@@ -39,7 +39,7 @@ docker compose logs -f                # check it started
 Update after new commits:
 
 ```bash
-git pull && docker compose up -d --build
+./update.sh
 ```
 
 All data lives in `./data/` (`ledger.db` and `reports/`). Copy that folder to keep a copy.
