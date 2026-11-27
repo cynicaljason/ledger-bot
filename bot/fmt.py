@@ -15,19 +15,24 @@ def _indian_group(int_part: str) -> str:
     return ",".join(groups) + "," + tail
 
 
-def inr(value: Decimal) -> str:
-    q = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+def _d(value) -> Decimal:
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def inr(value) -> str:
+    q = _d(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     sign = "-" if q < 0 else ""
     int_part, frac = f"{abs(q):.2f}".split(".")
     return f"{sign}₹{_indian_group(int_part)}.{frac}"
 
 
-def usdt(value: Decimal) -> str:
-    q = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+def usdt(value) -> str:
+    q = _d(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return f"{q:,.2f} USDT"
 
 
-def price(value: Decimal) -> str:
+def price(value) -> str:
+    value = _d(value)
     return f"₹{value.normalize():f}" if value == value.to_integral() else f"₹{value:f}"
 
 

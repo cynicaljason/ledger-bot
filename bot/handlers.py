@@ -1,4 +1,5 @@
 """Telegram handlers: trade entry flow, reports, holdings, export."""
+import logging
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
@@ -15,6 +16,8 @@ from .ledger import (
 )
 from .reports import write_statement
 from .validators import CHAINS, parse_positive_decimal, valid_address
+
+logger = logging.getLogger(__name__)
 
 CHAIN, AMOUNT, PRICE, RECV, SEND, CONFIRM = range(6)
 T_FCHAIN, T_FROM, T_TCHAIN, T_TO, T_AMT, T_CONFIRM = range(10, 16)
@@ -176,7 +179,7 @@ def _wallet_kb(ctx: ContextTypes.DEFAULT_TYPE, chain: str, exclude: str | None =
                if c == chain and w != exclude][:8]
     ctx.user_data["x_choices"] = [w for w, _ in wallets]
     rows = [[InlineKeyboardButton(f"{fmt.short_addr(w)} · {fmt.usdt(b)}", callback_data=f"xw:{i}")]
-            for i, (w, _) in enumerate(wallets)]
+            for i, (w, b) in enumerate(wallets)]
     rows.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
     return InlineKeyboardMarkup(rows)
 
@@ -513,9 +516,22 @@ async def undo_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.edit_message_text(f"Deleted transfer T{entry_id}.")
 
 
+# ---------- errors: never fail silently ----------
+
+async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.exception("Handler error", exc_info=ctx.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                f"⚠️ Something went wrong: {type(ctx.error).__name__}. Details are in the server logs.")
+        except Exception:
+            pass
+
+
 # ---------- wiring ----------
 
 def register(app: Application) -> None:
+    app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, owner_gate), group=-1)
 
     menu_texts = [BTN_BUY, BTN_SELL, BTN_TRANSFER, BTN_HOLD, BTN_TODAY, BTN_MONTH, BTN_PNL, BTN_HIST, BTN_EXPORT]
