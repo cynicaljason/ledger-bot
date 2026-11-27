@@ -1,0 +1,78 @@
+"""Monthly statements written to the server as CSV and Excel."""
+import csv
+import os
+
+from openpyxl import Workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
+
+from .ledger import LedgerState, Trade, summarize
+from .validators import CHAINS
+
+HEADERS = ["ID", "Date (IST)", "Side", "Chain", "USDT", "Price (INR)", "Total (INR)",
+           "Receiving Address", "Sending Address", "Profit (INR)", "Note"]
+
+
+def _row(t: Trade, state: LedgerState) -> list:
+    profit = state.profit.get(t.id) if t.side == "SELL" else None
+    return [
+        t.id,
+        t.created_at.strftime("%Y-%m-%d %H:%M"),
+        t.side,
+        CHAINS.get(t.chain, (t.chain,))[0],
+        float(t.usdt),
+        float(t.price_inr),
+        round(float(t.inr), 2),
+        t.receiving_address,
+        t.sending_address,
+        round(float(profit), 2) if profit is not None else "",
+        t.note or "",
+    ]
+
+
+def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
+                    label: str) -> tuple[str, str]:
+    """Write <reports_dir>/<label>/statement_<label>.{csv,xlsx}; return both paths."""
+    folder = os.path.join(reports_dir, label)
+    os.makedirs(folder, exist_ok=True)
+    csv_path = os.path.join(folder, f"statement_{label}.csv")
+    xlsx_path = os.path.join(folder, f"statement_{label}.xlsx")
+    rows = [_row(t, state) for t in trades]
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(HEADERS)
+        w.writerows(rows)
+
+    s = summarize(trades, state)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+    summary = [
+        ("Statement", label),
+        ("Buys", s.buys), ("USDT bought", float(s.buy_usdt)), ("INR paid", round(float(s.buy_inr), 2)),
+        ("Avg buy price", round(float(s.avg_buy), 4)),
+        ("Sells", s.sells), ("USDT sold", float(s.sell_usdt)), ("INR received", round(float(s.sell_inr), 2)),
+        ("Avg sell price", round(float(s.avg_sell), 4)),
+        ("Realized profit (INR)", round(float(s.profit), 2)),
+        ("USDT held at end", float(state.inventory) if label == "all" else ""),
+    ]
+    for k, v in summary:
+        ws.append([k, v])
+    for cell in ws["A"]:
+        cell.font = Font(bold=True)
+    ws.column_dimensions["A"].width = 24
+    ws.column_dimensions["B"].width = 18
+
+    tx = wb.create_sheet("Trades")
+    tx.append(HEADERS)
+    for cell in tx[1]:
+        cell.font = Font(bold=True)
+    for r in rows:
+        tx.append(r)
+    widths = [6, 17, 6, 10, 14, 12, 16, 46, 46, 14, 20]
+    for i, wdt in enumerate(widths, start=1):
+        tx.column_dimensions[get_column_letter(i)].width = wdt
+    tx.freeze_panes = "A2"
+    wb.save(xlsx_path)
+    return csv_path, xlsx_path

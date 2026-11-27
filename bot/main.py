@@ -1,0 +1,47 @@
+import logging
+from datetime import time
+
+from telegram import BotCommand
+from telegram.ext import Application
+
+from .config import IST, load_config
+from .db import Database
+from .handlers import monthly_job, register
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+COMMANDS = [
+    BotCommand("buy", "Record a BUY (receive USDT, pay INR)"),
+    BotCommand("sell", "Record a SELL (send USDT, receive INR)"),
+    BotCommand("holdings", "USDT held per chain + avg cost"),
+    BotCommand("pnl", "Profit today / this month / all time"),
+    BotCommand("today", "Today's summary"),
+    BotCommand("month", "Month summary, e.g. /month 2026-11"),
+    BotCommand("history", "Last trades, e.g. /history 20"),
+    BotCommand("export", "Excel + CSV statement, e.g. /export 2026-11"),
+    BotCommand("undo", "Delete the last entry"),
+    BotCommand("cancel", "Cancel the current entry"),
+]
+
+
+def build_app() -> Application:
+    cfg = load_config()
+
+    async def post_init(app: Application) -> None:
+        await app.bot.set_my_commands(COMMANDS)
+
+    app = Application.builder().token(cfg.bot_token).post_init(post_init).build()
+    app.bot_data["config"] = cfg
+    app.bot_data["db"] = Database(cfg.db_path)
+    register(app)
+    app.job_queue.run_monthly(monthly_job, when=time(0, 5, tzinfo=IST), day=1, name="monthly_statement")
+    return app
+
+
+def main() -> None:
+    build_app().run_polling()
+
+
+if __name__ == "__main__":
+    main()

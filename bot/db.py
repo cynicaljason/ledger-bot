@@ -1,0 +1,77 @@
+"""SQLite storage. One file, easy to copy off the server."""
+import os
+import sqlite3
+import threading
+from datetime import datetime
+from decimal import Decimal
+
+from .ledger import Trade
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS trades (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL,             -- ISO 8601, IST
+    side              TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    chain             TEXT NOT NULL,
+    usdt              TEXT NOT NULL,             -- Decimal as text, no float rounding
+    price_inr         TEXT NOT NULL,
+    receiving_address TEXT NOT NULL,
+    sending_address   TEXT NOT NULL,
+    note              TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trades_created ON trades (created_at);
+"""
+
+
+class Database:
+    def __init__(self, path: str):
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    def add_trade(self, created_at: datetime, side: str, chain: str, usdt: Decimal,
+                  price_inr: Decimal, receiving_address: str, sending_address: str,
+                  note: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO trades (created_at, side, chain, usdt, price_inr, "
+                "receiving_address, sending_address, note) VALUES (?,?,?,?,?,?,?,?)",
+                (created_at.isoformat(timespec="seconds"), side, chain, str(usdt),
+                 str(price_inr), receiving_address, sending_address, note),
+            )
+            self._conn.commit()
+            return cur.lastrowid
+
+    def all_trades(self) -> list[Trade]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM trades ORDER BY created_at, id").fetchall()
+        return [self._to_trade(r) for r in rows]
+
+    def last_trade(self) -> Trade | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 1").fetchone()
+        return self._to_trade(row) if row else None
+
+    def delete_trade(self, trade_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
+            self._conn.commit()
+
+    @staticmethod
+    def _to_trade(r: sqlite3.Row) -> Trade:
+        return Trade(
+            id=r["id"],
+            created_at=datetime.fromisoformat(r["created_at"]),
+            side=r["side"],
+            chain=r["chain"],
+            usdt=Decimal(r["usdt"]),
+            price_inr=Decimal(r["price_inr"]),
+            receiving_address=r["receiving_address"],
+            sending_address=r["sending_address"],
+            note=r["note"],
+        )
