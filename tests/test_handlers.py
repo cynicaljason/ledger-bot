@@ -68,17 +68,31 @@ def test_buy_sell_transfer_and_all_screens(env):
     sink, ctx, msg, cb = env
     # BUY 1000 @ 88 on Tron
     assert run(h.begin_trade(msg("/buy"), ctx)) == h.CHAIN
-    assert run(h.got_chain(cb("chain:TRON"), ctx)) == h.RECV   # chain -> addresses first
-    assert run(h.got_recv(msg("bad"), ctx)) == h.RECV          # invalid address rejected
-    assert run(h.got_recv(msg(TRON_A), ctx)) == h.SEND
-    assert run(h.got_send(msg(TRON_A), ctx)) == h.AMOUNT
+    assert run(h.got_chain(cb("chain:TRON"), ctx)) == h.OURS   # chain -> your wallet first
+    assert "RECEIVED" in sink[-1]
+    assert run(h.ours_text(msg("bad"), ctx)) == h.OURS         # invalid address rejected
+    assert run(h.ours_text(msg(TRON_A), ctx)) == h.OTHER       # new wallet typed
+    assert run(h.other_skip(cb("skip"), ctx)) == h.AMOUNT      # counterparty skipped
     assert run(h.got_amount(msg("abc"), ctx)) == h.AMOUNT      # non-number rejected
     assert run(h.got_amount(msg("1,000"), ctx)) == h.PRICE
     assert run(h.got_price(msg("88.5"), ctx)) == h.CONFIRM
     assert "Amount: 1,000.00 USDT" in sink[-1] and "Price: ₹88.5" in sink[-1]
     run(h.save_trade(cb("save"), ctx))
     assert "INR balance: -₹88,500.00" in sink[-1]               # BUY pays INR out
-    assert "Saved #1" in sink[-1]
+    assert "New wallet" in sink[-1] and "1,000.00 USDT" in sink[-1]
+
+    # second BUY into the same wallet, picked from the buttons
+    run(h.begin_trade(msg("/buy"), ctx))
+    run(h.got_chain(cb("chain:TRON"), ctx))
+    assert run(h.ours_pick(cb("tw:0"), ctx)) == h.OTHER
+    run(h.other_text(msg(TRON_A), ctx))
+    run(h.got_amount(msg("100"), ctx))
+    run(h.got_price(msg("88.5"), ctx))
+    run(h.save_trade(cb("save"), ctx))
+    assert "1,000.00 USDT → 1,100.00 USDT" in sink[-1]
+    run(h.undo(msg("x"), ctx))
+    run(h.undo_confirm(cb("undo:trade:2"), ctx))
+    assert sink[-1] == "Deleted #2."
 
     # Bridge 1000 Tron -> Ethereum wallet B
     run(h.begin_transfer(msg("/transfer"), ctx))
@@ -93,12 +107,14 @@ def test_buy_sell_transfer_and_all_screens(env):
     # SELL 400 @ 90 from Ethereum wallet B
     run(h.begin_trade(msg("/sell"), ctx))
     run(h.got_chain(cb("chain:ETH"), ctx))
-    run(h.got_recv(msg(ETH_C), ctx))
-    run(h.got_send(msg(ETH_B), ctx))
+    assert "SEND the USDT from" in sink[-1]
+    run(h.ours_pick(cb("tw:0"), ctx))                           # wallet B (bridged in)
+    run(h.other_text(msg(ETH_C), ctx))
     assert run(h.got_amount(msg("400"), ctx)) == h.PRICE
     assert run(h.got_price(msg("90"), ctx)) == h.CONFIRM
     run(h.save_trade(cb("save"), ctx))
     assert "Profit on this trade: ₹600.00" in sink[-1]          # (90 - 88.5) x 400
+    assert "1,000.00 USDT → 600.00 USDT" in sink[-1]
 
     run(h.holdings(msg("x"), ctx))
     out = sink[-1]
@@ -116,5 +132,5 @@ def test_buy_sell_transfer_and_all_screens(env):
 
     # undo removes the SELL (the latest entry)
     run(h.undo(msg("x"), ctx))
-    run(h.undo_confirm(cb("undo:trade:2"), ctx))
-    assert sink[-1] == "Deleted #2."
+    run(h.undo_confirm(cb("undo:trade:3"), ctx))
+    assert sink[-1] == "Deleted #3."

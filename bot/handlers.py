@@ -12,14 +12,14 @@ from . import fmt
 from .config import IST, Config
 from .db import Database
 from .ledger import (
-    PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period, inr_balance, month_range, replay, summarize,
+    PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period, inr_balance, our_wallet, month_range, replay, summarize,
 )
 from .reports import write_statement
 from .validators import CHAINS, parse_positive_decimal, valid_address
 
 logger = logging.getLogger(__name__)
 
-CHAIN, AMOUNT, PRICE, RECV, SEND, CONFIRM = range(6)
+CHAIN, AMOUNT, PRICE, OURS, OTHER, CONFIRM = range(6)
 T_FCHAIN, T_FROM, T_TCHAIN, T_TO, T_AMT, T_CONFIRM = range(10, 16)
 
 BTN_BUY, BTN_SELL, BTN_TRANSFER = "🟢 BUY", "🔴 SELL", "🔁 Transfer"
@@ -81,53 +81,99 @@ async def begin_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     text = (update.effective_message.text or "").lower()
     side = "BUY" if "buy" in text else "SELL"
     ctx.user_data.pop("x", None)
-    ctx.user_data["t"] = {"side": side}
+    ctx.user_data["t"] = {"side": side, "other": ""}
     await update.effective_message.reply_text(f"{side} — choose chain:", reply_markup=_chain_kb("chain"))
     return CHAIN
+
+
+def _wallet_balance(ctx: ContextTypes.DEFAULT_TYPE, chain: str, wallet: str):
+    db = _db(ctx)
+    return holdings_by_wallet(db.all_trades(), db.all_transfers()).get((chain, wallet))
+
+
+def _ours_prompt(side: str, chain: str) -> str:
+    name = CHAINS[chain][0]
+    if side == "BUY":
+        return f"BUY on {name}\n\nWhich of your addresses RECEIVED the USDT?\nPick one or type a new address:"
+    return f"SELL on {name}\n\nWhich of your addresses did you SEND the USDT from?\nPick one or type a new address:"
+
+
+def _other_prompt(side: str) -> str:
+    who = "came FROM (counterparty)" if side == "BUY" else "was sent TO (counterparty)"
+    return f"Address the USDT {who}?\nType it, or tap Skip."
+
+
+SKIP_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Skip", callback_data="skip"),
+                                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
 
 
 async def got_chain(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     q = update.callback_query
     await q.answer()
     chain = q.data.split(":", 1)[1]
-    ctx.user_data["t"]["chain"] = chain
-    await q.edit_message_text(f"{ctx.user_data['t']['side']} on {CHAINS[chain][0]}\n\n"
-                              f"Receiving address — where funds are received:")
-    return RECV
+    t = ctx.user_data["t"]
+    t["chain"] = chain
+    await q.edit_message_text(_ours_prompt(t["side"], chain), reply_markup=_wallet_kb(ctx, chain, prefix="tw"))
+    return OURS
 
 
-async def got_recv(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+async def _set_ours(update: Update, ctx: ContextTypes.DEFAULT_TYPE, addr: str) -> int:
+    ctx.user_data["t"]["ours"] = addr
+    text = f"Your wallet: {addr}\n\n" + _other_prompt(ctx.user_data["t"]["side"])
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=SKIP_KB)
+    else:
+        await update.message.reply_text(text, reply_markup=SKIP_KB)
+    return OTHER
+
+
+async def ours_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    idx = int(update.callback_query.data.split(":", 1)[1])
+    return await _set_ours(update, ctx, ctx.user_data["x_choices"][idx])
+
+
+async def ours_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     addr = update.message.text.strip()
     chain = ctx.user_data["t"]["chain"]
     if not valid_address(chain, addr):
         await update.message.reply_text(f"That isn't a valid {CHAINS[chain][0]} address. Try again:")
-        return RECV
-    ctx.user_data["t"]["recv"] = addr
-    await update.message.reply_text(f"Sending address ({CHAINS[chain][0]}) — where funds are sent:")
-    return SEND
+        return OURS
+    return await _set_ours(update, ctx, addr)
 
 
-async def got_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+async def other_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     addr = update.message.text.strip()
     t = ctx.user_data["t"]
     if not valid_address(t["chain"], addr):
-        await update.message.reply_text(f"That isn't a valid {CHAINS[t['chain']][0]} address. Try again:")
-        return SEND
-    t["send"] = addr
+        await update.message.reply_text(f"That isn't a valid {CHAINS[t['chain']][0]} address. "
+                                        "Try again, or tap Skip.", reply_markup=SKIP_KB)
+        return OTHER
+    t["other"] = addr
     await update.message.reply_text("USDT amount?")
     return AMOUNT
 
 
-def _confirm_view(t: dict) -> tuple[str, InlineKeyboardMarkup]:
+async def other_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    ctx.user_data["t"]["other"] = ""
+    await q.edit_message_text(f"Your wallet: {ctx.user_data['t']['ours']}\nCounterparty: —\n\nUSDT amount?")
+    return AMOUNT
+
+
+def _confirm_view(t: dict, wallet_bal=None) -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="save"),
                                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
     text = (f"Confirm {t['side']}\n"
             f"Chain: {CHAINS[t['chain']][0]}\n"
-            f"Receiving: {t['recv']}\n"
-            f"Sending: {t['send']}\n"
+            f"Your wallet: {t['ours']}\n"
+            f"Counterparty: {t['other'] or '—'}\n"
             f"Amount: {fmt.usdt(t['usdt'])}\n"
             f"Price: {fmt.price(t['price'])}\n"
             f"Total: {fmt.inr(t['usdt'] * t['price'])}")
+    if t["side"] == "SELL" and (wallet_bal or 0) < t["usdt"]:
+        text += f"\n\n⚠️ This wallet only has {fmt.usdt(wallet_bal or 0)} in the ledger."
     return text, kb
 
 
@@ -146,8 +192,9 @@ async def got_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     if value is None:
         await update.message.reply_text("Enter a positive price, e.g. 89.25")
         return PRICE
-    ctx.user_data["t"]["price"] = value
-    text, kb = _confirm_view(ctx.user_data["t"])
+    t = ctx.user_data["t"]
+    t["price"] = value
+    text, kb = _confirm_view(t, _wallet_balance(ctx, t["chain"], t["ours"]))
     await update.message.reply_text(text, reply_markup=kb)
     return CONFIRM
 
@@ -156,8 +203,12 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     q = update.callback_query
     await q.answer()
     t = ctx.user_data.pop("t")
+    ctx.user_data.pop("x_choices", None)
     db = _db(ctx)
-    trade_id = db.add_trade(_now(), t["side"], t["chain"], t["usdt"], t["price"], t["recv"], t["send"])
+    before = _wallet_balance(ctx, t["chain"], t["ours"])
+    recv, send = (t["ours"], t["other"]) if t["side"] == "BUY" else (t["other"], t["ours"])
+    trade_id = db.add_trade(_now(), t["side"], t["chain"], t["usdt"], t["price"], recv, send)
+    after = _wallet_balance(ctx, t["chain"], t["ours"])
     state = replay(db.all_trades())
     lines = [f"✅ Saved #{trade_id}: {t['side']} {fmt.usdt(t['usdt'])} @ {fmt.price(t['price'])} "
              f"on {CHAINS[t['chain']][0]}"]
@@ -166,7 +217,11 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         if trade_id in state.shortfall:
             lines.append(f"⚠️ {fmt.usdt(state.shortfall[trade_id])} sold beyond recorded holdings — "
                          "no cost basis, booked at zero profit. Add the missing BUY if this is a gap.")
-    lines.append(f"Holdings: {fmt.usdt(state.inventory)} @ avg {fmt.inr(state.avg_cost)}")
+    if before is None:
+        lines.append(f"🆕 New wallet {fmt.short_addr(t['ours'])}: {fmt.usdt(after)}")
+    else:
+        lines.append(f"Wallet {fmt.short_addr(t['ours'])}: {fmt.usdt(before)} → {fmt.usdt(after)}")
+    lines.append(f"Total holdings: {fmt.usdt(state.inventory)} @ avg {fmt.inr(state.avg_cost)}")
     lines.append(f"INR balance: {fmt.inr(inr_balance(db.all_trades()))}")
     await q.edit_message_text("\n".join(lines))
     return ConversationHandler.END
@@ -174,14 +229,15 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 # ---------- transfer between own wallets ----------
 
-def _wallet_kb(ctx: ContextTypes.DEFAULT_TYPE, chain: str, exclude: str | None = None) -> InlineKeyboardMarkup:
+def _wallet_kb(ctx: ContextTypes.DEFAULT_TYPE, chain: str, exclude: str | None = None,
+               prefix: str = "xw") -> InlineKeyboardMarkup:
     """Buttons for wallets already used on this chain, biggest balance first."""
     db = _db(ctx)
     balances = holdings_by_wallet(db.all_trades(), db.all_transfers())
     wallets = [(w, b) for (c, w), b in sorted(balances.items(), key=lambda kv: -kv[1])
                if c == chain and w != exclude][:8]
     ctx.user_data["x_choices"] = [w for w, _ in wallets]
-    rows = [[InlineKeyboardButton(f"{fmt.short_addr(w)} · {fmt.usdt(b)}", callback_data=f"xw:{i}")]
+    rows = [[InlineKeyboardButton(f"{fmt.short_addr(w)} · {fmt.usdt(b)}", callback_data=f"{prefix}:{i}")]
             for i, (w, b) in enumerate(wallets)]
     rows.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
     return InlineKeyboardMarkup(rows)
@@ -430,7 +486,8 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 f"{fmt.usdt(e.usdt)} @ {fmt.price(e.price_inr)} = {fmt.inr(e.inr)}")
         if e.side == "SELL":
             line += f" | P&L {fmt.inr(state.profit.get(e.id, 0))}"
-        line += f"\n   recv {fmt.short_addr(e.receiving_address)} · send {fmt.short_addr(e.sending_address)}"
+        cp = e.sending_address if e.side == "BUY" else e.receiving_address
+        line += f"\n   wallet {fmt.short_addr(our_wallet(e))}" + (f" · counterparty {fmt.short_addr(cp)}" if cp else "")
         lines.append(line)
     await update.effective_message.reply_text("\n".join(lines))
 
@@ -552,8 +609,8 @@ def register(app: Application) -> None:
             CHAIN: [CallbackQueryHandler(got_chain, pattern=r"^chain:")],
             AMOUNT: [MessageHandler(text, got_amount)],
             PRICE: [MessageHandler(text, got_price)],
-            RECV: [MessageHandler(text, got_recv)],
-            SEND: [MessageHandler(text, got_send)],
+            OURS: [CallbackQueryHandler(ours_pick, pattern=r"^tw:"), MessageHandler(text, ours_text)],
+            OTHER: [CallbackQueryHandler(other_skip, pattern=r"^skip$"), MessageHandler(text, other_text)],
             CONFIRM: [CallbackQueryHandler(save_trade, pattern=r"^save$")],
             T_FCHAIN: [CallbackQueryHandler(x_from_chain, pattern=r"^xfc:")],
             T_FROM: [CallbackQueryHandler(x_from_pick, pattern=r"^xw:"), MessageHandler(text, x_from_text)],
