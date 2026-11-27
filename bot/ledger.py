@@ -72,6 +72,11 @@ class Transfer:
     note: str | None = None
 
 
+def inr_balance(trades: list[Trade], opening: Decimal = D0) -> Decimal:
+    """INR cash: BUY pays INR out (negative), SELL brings INR in (positive)."""
+    return opening + sum((t.inr if t.side == "SELL" else -t.inr for t in trades), D0)
+
+
 def our_wallet(t: Trade) -> str:
     """Our wallet in a trade: BUY receives USDT into it, SELL sends USDT out of it."""
     return t.receiving_address if t.side == "BUY" else t.sending_address

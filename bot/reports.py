@@ -54,6 +54,7 @@ def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
         ("Avg buy price", round(float(s.avg_buy), 4)),
         ("Sells", s.sells), ("USDT sold", float(s.sell_usdt)), ("INR received", round(float(s.sell_inr), 2)),
         ("Avg sell price", round(float(s.avg_sell), 4)),
+        ("Net INR (received − paid)", round(float(s.sell_inr - s.buy_inr), 2)),
         ("Realized profit (INR)", round(float(s.profit), 2)),
         ("USDT held at end", float(state.inventory) if label == "all" else ""),
     ]
