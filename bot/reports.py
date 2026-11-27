@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
-from .ledger import LedgerState, Trade, summarize
+from .ledger import LedgerState, Trade, Transfer, summarize
 from .validators import CHAINS
 
 HEADERS = ["ID", "Date (IST)", "Side", "Chain", "USDT", "Price (INR)", "Total (INR)",
@@ -31,7 +31,7 @@ def _row(t: Trade, state: LedgerState) -> list:
 
 
 def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
-                    label: str) -> tuple[str, str]:
+                    label: str, transfers: list[Transfer] = ()) -> tuple[str, str]:
     """Write <reports_dir>/<label>/statement_<label>.{csv,xlsx}; return both paths."""
     folder = os.path.join(reports_dir, label)
     os.makedirs(folder, exist_ok=True)
@@ -74,5 +74,17 @@ def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
     for i, wdt in enumerate(widths, start=1):
         tx.column_dimensions[get_column_letter(i)].width = wdt
     tx.freeze_panes = "A2"
+
+    xf = wb.create_sheet("Transfers")
+    xf.append(["ID", "Date (IST)", "From Chain", "From Wallet", "To Chain", "To Wallet", "USDT", "Note"])
+    for cell in xf[1]:
+        cell.font = Font(bold=True)
+    for x in transfers:
+        xf.append([x.id, x.created_at.strftime("%Y-%m-%d %H:%M"), CHAINS.get(x.from_chain, (x.from_chain,))[0],
+                   x.from_address, CHAINS.get(x.to_chain, (x.to_chain,))[0], x.to_address,
+                   float(x.usdt), x.note or ""])
+    for i, wdt in enumerate([6, 17, 10, 46, 10, 46, 14, 20], start=1):
+        xf.column_dimensions[get_column_letter(i)].width = wdt
+    xf.freeze_panes = "A2"
     wb.save(xlsx_path)
     return csv_path, xlsx_path

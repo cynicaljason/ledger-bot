@@ -4,7 +4,7 @@ from decimal import Decimal as D
 from bot import fmt
 from bot.config import IST
 from bot.db import Database
-from bot.ledger import Trade, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
+from bot.ledger import Trade, Transfer, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
 from bot.reports import write_statement
 from bot.validators import parse_positive_decimal, valid_address
 
@@ -47,6 +47,30 @@ def test_holdings_by_wallet():
     a = Trade(1, T0, "BUY", "ETH", D(100), D(88), "0xOURS", "0xTHEM")
     b = Trade(2, T0, "SELL", "ETH", D(40), D(90), "0xBUYER", "0xOURS")
     assert holdings_by_wallet([a, b]) == {("ETH", "0xOURS"): 60}
+
+
+def test_transfer_moves_wallet_balance_not_total():
+    buy = Trade(1, T0, "BUY", "TRON", D(1000), D(88), "TA", "x")
+    sell = Trade(2, T0 + timedelta(hours=2), "SELL", "ETH", D(1000), D(90), "buyer", "0xB")
+    bridge = Transfer(1, T0 + timedelta(hours=1), "TRON", "TA", "ETH", "0xB", D(1000))
+    w = holdings_by_wallet([buy, sell], [bridge])
+    assert w == {("TRON", "TA"): 0, ("ETH", "0xB"): 0}
+    assert holdings_by_chain([buy, sell], [bridge]) == {"TRON": 0, "ETH": 0}
+    assert replay([buy, sell]).profit[2] == 2000
+
+
+def test_db_transfer_and_undo_order(tmp_path):
+    db = Database(str(tmp_path / "l.db"))
+    db.add_trade(T0, "BUY", "TRON", D(10), D(88), "TA", "x")
+    db.add_transfer(T0 + timedelta(minutes=1), "TRON", "TA", "TRON", "TB", D(4))
+    kind, e = db.last_entry()
+    assert kind == "transfer" and e.usdt == 4
+    db.delete_transfer(e.id)
+    assert db.last_entry()[0] == "trade"
+    csv_p, xlsx_p = write_statement(db.all_trades(), replay(db.all_trades()), str(tmp_path / "r"), "all",
+                                    db.all_transfers())
+    from openpyxl import load_workbook
+    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers"]
 
 
 def test_month_range_december():

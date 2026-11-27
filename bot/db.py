@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
-from .ledger import Trade
+from .ledger import Trade, Transfer
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -20,6 +20,16 @@ CREATE TABLE IF NOT EXISTS trades (
     note              TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trades_created ON trades (created_at);
+CREATE TABLE IF NOT EXISTS transfers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    from_chain   TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    to_chain     TEXT NOT NULL,
+    to_address   TEXT NOT NULL,
+    usdt         TEXT NOT NULL,
+    note         TEXT
+);
 """
 
 
@@ -61,6 +71,57 @@ class Database:
         with self._lock:
             self._conn.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
             self._conn.commit()
+
+    # ----- transfers between our own wallets -----
+
+    def add_transfer(self, created_at: datetime, from_chain: str, from_address: str,
+                     to_chain: str, to_address: str, usdt: Decimal, note: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO transfers (created_at, from_chain, from_address, to_chain, to_address, usdt, note) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (created_at.isoformat(timespec="seconds"), from_chain, from_address, to_chain,
+                 to_address, str(usdt), note),
+            )
+            self._conn.commit()
+            return cur.lastrowid
+
+    def all_transfers(self) -> list[Transfer]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM transfers ORDER BY created_at, id").fetchall()
+        return [self._to_transfer(r) for r in rows]
+
+    def last_transfer(self) -> Transfer | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM transfers ORDER BY id DESC LIMIT 1").fetchone()
+        return self._to_transfer(row) if row else None
+
+    def delete_transfer(self, transfer_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
+            self._conn.commit()
+
+    def last_entry(self) -> tuple[str, Trade | Transfer] | None:
+        """Most recently recorded entry across trades and transfers."""
+        t, x = self.last_trade(), self.last_transfer()
+        if t is None and x is None:
+            return None
+        if x is None or (t is not None and t.created_at >= x.created_at):
+            return "trade", t
+        return "transfer", x
+
+    @staticmethod
+    def _to_transfer(r: sqlite3.Row) -> Transfer:
+        return Transfer(
+            id=r["id"],
+            created_at=datetime.fromisoformat(r["created_at"]),
+            from_chain=r["from_chain"],
+            from_address=r["from_address"],
+            to_chain=r["to_chain"],
+            to_address=r["to_address"],
+            usdt=Decimal(r["usdt"]),
+            note=r["note"],
+        )
 
     @staticmethod
     def _to_trade(r: sqlite3.Row) -> Trade:

@@ -59,11 +59,17 @@ def replay(trades: list[Trade]) -> LedgerState:
     return s
 
 
-def holdings_by_chain(trades: list[Trade]) -> dict[str, Decimal]:
-    out: dict[str, Decimal] = defaultdict(lambda: D0)
-    for t in trades:
-        out[t.chain] += t.usdt if t.side == "BUY" else -t.usdt
-    return dict(out)
+@dataclass
+class Transfer:
+    """USDT moved between our own wallets (same chain or bridged). No effect on profit or total."""
+    id: int
+    created_at: datetime
+    from_chain: str
+    from_address: str
+    to_chain: str
+    to_address: str
+    usdt: Decimal
+    note: str | None = None
 
 
 def our_wallet(t: Trade) -> str:
@@ -71,10 +77,20 @@ def our_wallet(t: Trade) -> str:
     return t.receiving_address if t.side == "BUY" else t.sending_address
 
 
-def holdings_by_wallet(trades: list[Trade]) -> dict[tuple[str, str], Decimal]:
+def holdings_by_wallet(trades: list[Trade], transfers: list[Transfer] = ()) -> dict[tuple[str, str], Decimal]:
     out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
     for t in trades:
         out[(t.chain, our_wallet(t))] += t.usdt if t.side == "BUY" else -t.usdt
+    for x in transfers:
+        out[(x.from_chain, x.from_address)] -= x.usdt
+        out[(x.to_chain, x.to_address)] += x.usdt
+    return dict(out)
+
+
+def holdings_by_chain(trades: list[Trade], transfers: list[Transfer] = ()) -> dict[str, Decimal]:
+    out: dict[str, Decimal] = defaultdict(lambda: D0)
+    for (chain, _), bal in holdings_by_wallet(trades, transfers).items():
+        out[chain] += bal
     return dict(out)
 
 

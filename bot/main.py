@@ -14,6 +14,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 COMMANDS = [
     BotCommand("buy", "Record a BUY (receive USDT, pay INR)"),
     BotCommand("sell", "Record a SELL (send USDT, receive INR)"),
+    BotCommand("transfer", "Move USDT between your own wallets"),
     BotCommand("holdings", "USDT held per chain + avg cost"),
     BotCommand("pnl", "Profit today / this month / all time"),
     BotCommand("today", "Today's summary"),
