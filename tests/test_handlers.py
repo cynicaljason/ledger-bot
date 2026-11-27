@@ -29,8 +29,8 @@ class FakeQuery:
         self.data, self.sink = data, sink
         self.message = FakeMessage(sink)
 
-    async def answer(self):
-        pass
+    async def answer(self, *a, **kw):
+        self.sink.append(f"ANSWER:{a[0] if a else ''}")
 
     async def edit_message_text(self, text, **kw):
         self.sink.append(text)
@@ -64,16 +64,28 @@ def test_screens_on_empty_ledger(env):
     assert "All time: ₹0.00" in sink[1]
 
 
+def test_keypad_rules():
+    p = h._kp_press
+    assert p("", ".") == "0." and p("1.", ".") == "1." and p("0", "5") == "5"
+    assert p("0", "0") == "0" and p("12", "del") == "1" and p("", "del") == ""
+
+
 def test_buy_sell_transfer_and_all_screens(env):
     sink, ctx, msg, cb = env
     # BUY 1000 @ 88 on Tron
     assert run(h.begin_trade(msg("/buy"), ctx)) == h.CHAIN
-    assert run(h.got_chain(cb("chain:TRON"), ctx)) == h.AMOUNT
-    assert run(h.got_amount(msg("1,000"), ctx)) == h.PRICE
-    assert run(h.got_price(msg("88"), ctx)) == h.RECV
+    assert run(h.got_chain(cb("chain:TRON"), ctx)) == h.RECV   # chain -> addresses first
     assert run(h.got_recv(msg("bad"), ctx)) == h.RECV          # invalid address rejected
     assert run(h.got_recv(msg(TRON_A), ctx)) == h.SEND
-    assert run(h.got_send(msg(TRON_A), ctx)) == h.CONFIRM
+    assert run(h.got_send(msg(TRON_A), ctx)) == h.AMOUNT
+    assert run(h.amount_pad(cb("kp:ok"), ctx)) == h.AMOUNT     # empty pad rejected
+    for k in ["1", "0", "0", "0", "5", "del"]:                  # 10005 then backspace -> 1000
+        assert run(h.amount_pad(cb(f"kp:{k}"), ctx)) == h.AMOUNT
+    assert run(h.amount_pad(cb("kp:ok"), ctx)) == h.PRICE
+    for k in ["8", "8", ".", ".", "5"]:                         # second dot ignored -> 88.5
+        run(h.price_pad(cb(f"kp:{k}"), ctx))
+    assert run(h.price_pad(cb("kp:ok"), ctx)) == h.CONFIRM
+    assert "Amount: 1,000.00 USDT" in sink[-1] and "Price: ₹88.5" in sink[-1]
     run(h.save_trade(cb("save"), ctx))
     assert "Saved #1" in sink[-1]
 
@@ -90,19 +102,19 @@ def test_buy_sell_transfer_and_all_screens(env):
     # SELL 400 @ 90 from Ethereum wallet B
     run(h.begin_trade(msg("/sell"), ctx))
     run(h.got_chain(cb("chain:ETH"), ctx))
-    run(h.got_amount(msg("400"), ctx))
-    run(h.got_price(msg("90"), ctx))
     run(h.got_recv(msg(ETH_C), ctx))
     run(h.got_send(msg(ETH_B), ctx))
+    assert run(h.got_amount(msg("400"), ctx)) == h.PRICE        # typing still works
+    assert run(h.got_price(msg("90"), ctx)) == h.CONFIRM
     run(h.save_trade(cb("save"), ctx))
-    assert "Profit on this trade: ₹800.00" in sink[-2] + sink[-1]
+    assert "Profit on this trade: ₹600.00" in sink[-1]          # (90 - 88.5) x 400
 
     run(h.holdings(msg("x"), ctx))
     out = sink[-1]
     assert "Ethereum: 600.00 USDT" in out and "Tron: 0.00 USDT" in out and "Total: 600.00 USDT" in out
 
     run(h.pnl(msg("x"), ctx))
-    assert "All time: ₹800.00" in sink[-1]
+    assert "All time: ₹600.00" in sink[-1]
     for fn in (h.today, h.month, h.history):
         run(fn(msg("x"), ctx))
     assert "TRANSFER" in sink[-1]

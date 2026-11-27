@@ -91,28 +91,8 @@ async def got_chain(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     await q.answer()
     chain = q.data.split(":", 1)[1]
     ctx.user_data["t"]["chain"] = chain
-    await q.edit_message_text(f"{ctx.user_data['t']['side']} on {CHAINS[chain][0]}\n\nUSDT amount?")
-    return AMOUNT
-
-
-async def got_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    value = parse_positive_decimal(update.message.text)
-    if value is None:
-        await update.message.reply_text("Enter a positive number, e.g. 1500 or 1500.50")
-        return AMOUNT
-    ctx.user_data["t"]["usdt"] = value
-    await update.message.reply_text("Price in INR per USDT? (e.g. 89.25)")
-    return PRICE
-
-
-async def got_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    value = parse_positive_decimal(update.message.text)
-    if value is None:
-        await update.message.reply_text("Enter a positive price, e.g. 89.25")
-        return PRICE
-    ctx.user_data["t"]["price"] = value
-    chain = CHAINS[ctx.user_data["t"]["chain"]][0]
-    await update.message.reply_text(f"Receiving address ({chain}) — where funds are received:")
+    await q.edit_message_text(f"{ctx.user_data['t']['side']} on {CHAINS[chain][0]}\n\n"
+                              f"Receiving address — where funds are received:")
     return RECV
 
 
@@ -134,19 +114,119 @@ async def got_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await update.message.reply_text(f"That isn't a valid {CHAINS[t['chain']][0]} address. Try again:")
         return SEND
     t["send"] = addr
-    total = t["usdt"] * t["price"]
+    ctx.user_data["kp"] = ""
+    await update.message.reply_text(_kp_text("USDT amount", ""), reply_markup=KEYPAD, parse_mode="HTML")
+    return AMOUNT
+
+
+# ---------- number pad (Telegram can't force the phone's numeric keyboard) ----------
+
+KEYPAD = InlineKeyboardMarkup([
+    [InlineKeyboardButton(d, callback_data=f"kp:{d}") for d in "123"],
+    [InlineKeyboardButton(d, callback_data=f"kp:{d}") for d in "456"],
+    [InlineKeyboardButton(d, callback_data=f"kp:{d}") for d in "789"],
+    [InlineKeyboardButton(".", callback_data="kp:."), InlineKeyboardButton("0", callback_data="kp:0"),
+     InlineKeyboardButton("⌫", callback_data="kp:del")],
+    [InlineKeyboardButton("✖ Cancel", callback_data="cancel"), InlineKeyboardButton("✅ Done", callback_data="kp:ok")],
+])
+
+
+def _kp_text(label: str, buf: str) -> str:
+    return f"{label}:\n\n<code>{buf or '0'}</code>\n\n(tap the pad, or type the number)"
+
+
+def _kp_press(buf: str, key: str) -> str:
+    if key == "del":
+        return buf[:-1]
+    if key == "." and "." in buf:
+        return buf
+    if len(buf) >= 14:
+        return buf
+    if key == "." and not buf:
+        return "0."
+    if key == "0" and buf == "0":
+        return buf
+    if key.isdigit() and buf == "0":
+        return key
+    return buf + key
+
+
+async def _keypad_step(update: Update, ctx: ContextTypes.DEFAULT_TYPE, label: str, state: int) -> tuple[bool, object]:
+    """Handle one pad press. Returns (done, Decimal|None)."""
+    q = update.callback_query
+    key = q.data.split(":", 1)[1]
+    buf = ctx.user_data.get("kp", "")
+    if key == "ok":
+        value = parse_positive_decimal(buf)
+        if value is None:
+            await q.answer("Enter a number greater than 0", show_alert=True)
+            return False, None
+        await q.answer()
+        return True, value
+    await q.answer()
+    new = _kp_press(buf, key)
+    if new != buf:
+        ctx.user_data["kp"] = new
+        await q.edit_message_text(_kp_text(label, new), reply_markup=KEYPAD, parse_mode="HTML")
+    return False, None
+
+
+def _confirm_view(t: dict) -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="save"),
                                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
-    await update.message.reply_text(
-        f"Confirm {t['side']}\n"
-        f"Chain: {CHAINS[t['chain']][0]}\n"
-        f"Amount: {fmt.usdt(t['usdt'])}\n"
-        f"Price: {fmt.price(t['price'])}\n"
-        f"Total: {fmt.inr(total)}\n"
-        f"Receiving: {t['recv']}\n"
-        f"Sending: {t['send']}",
-        reply_markup=kb,
-    )
+    text = (f"Confirm {t['side']}\n"
+            f"Chain: {CHAINS[t['chain']][0]}\n"
+            f"Receiving: {t['recv']}\n"
+            f"Sending: {t['send']}\n"
+            f"Amount: {fmt.usdt(t['usdt'])}\n"
+            f"Price: {fmt.price(t['price'])}\n"
+            f"Total: {fmt.inr(t['usdt'] * t['price'])}")
+    return text, kb
+
+
+async def amount_pad(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    done, value = await _keypad_step(update, ctx, "USDT amount", AMOUNT)
+    if not done:
+        return AMOUNT
+    ctx.user_data["t"]["usdt"] = value
+    ctx.user_data["kp"] = ""
+    await update.callback_query.edit_message_text(
+        f"Amount: {fmt.usdt(value)}\n\n" + _kp_text("Price in INR per USDT", ""),
+        reply_markup=KEYPAD, parse_mode="HTML")
+    return PRICE
+
+
+async def got_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    value = parse_positive_decimal(update.message.text)
+    if value is None:
+        await update.message.reply_text("Enter a positive number, e.g. 1500 or 1500.50")
+        return AMOUNT
+    ctx.user_data["t"]["usdt"] = value
+    ctx.user_data["kp"] = ""
+    await update.message.reply_text(_kp_text("Price in INR per USDT", ""), reply_markup=KEYPAD, parse_mode="HTML")
+    return PRICE
+
+
+async def price_pad(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    done, value = await _keypad_step(update, ctx, "Price in INR per USDT", PRICE)
+    if not done:
+        return PRICE
+    ctx.user_data["t"]["price"] = value
+    ctx.user_data.pop("kp", None)
+    text, kb = _confirm_view(ctx.user_data["t"])
+    await update.callback_query.edit_message_text(text, reply_markup=kb)
+    return CONFIRM
+
+
+async def got_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    value = parse_positive_decimal(update.message.text)
+    if value is None:
+        await update.message.reply_text("Enter a positive price, e.g. 89.25")
+        return PRICE
+    ctx.user_data["t"]["price"] = value
+    ctx.user_data.pop("kp", None)
+    text, kb = _confirm_view(ctx.user_data["t"])
+    await update.message.reply_text(text, reply_markup=kb)
     return CONFIRM
 
 
@@ -309,9 +389,8 @@ async def x_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    ctx.user_data.pop("t", None)
-    ctx.user_data.pop("x", None)
-    ctx.user_data.pop("x_choices", None)
+    for key in ("t", "x", "x_choices", "kp"):
+        ctx.user_data.pop(key, None)
     if update.callback_query:
         await update.callback_query.answer()
         await update.callback_query.edit_message_text("Cancelled.")
@@ -546,8 +625,8 @@ def register(app: Application) -> None:
         ],
         states={
             CHAIN: [CallbackQueryHandler(got_chain, pattern=r"^chain:")],
-            AMOUNT: [MessageHandler(text, got_amount)],
-            PRICE: [MessageHandler(text, got_price)],
+            AMOUNT: [CallbackQueryHandler(amount_pad, pattern=r"^kp:"), MessageHandler(text, got_amount)],
+            PRICE: [CallbackQueryHandler(price_pad, pattern=r"^kp:"), MessageHandler(text, got_price)],
             RECV: [MessageHandler(text, got_recv)],
             SEND: [MessageHandler(text, got_send)],
             CONFIRM: [CallbackQueryHandler(save_trade, pattern=r"^save$")],
