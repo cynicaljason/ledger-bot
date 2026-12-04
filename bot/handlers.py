@@ -62,6 +62,13 @@ async def owner_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         raise ApplicationHandlerStop
 
 
+def _position_line(state) -> str:
+    if state.inventory < 0:
+        return (f"Sold ahead (to buy back): {fmt.usdt(-state.inventory)} "
+                f"@ avg sell {fmt.inr(state.avg_cost)}")
+    return f"Total holdings: {fmt.usdt(state.inventory)} @ avg {fmt.inr(state.avg_cost)}"
+
+
 # ---------- basic ----------
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -212,16 +219,16 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     state = replay(db.all_trades())
     lines = [f"✅ Saved #{trade_id}: {t['side']} {fmt.usdt(t['usdt'])} @ {fmt.price(t['price'])} "
              f"on {CHAINS[t['chain']][0]}"]
-    if t["side"] == "SELL":
-        lines.append(f"Profit on this trade: {fmt.inr(state.profit.get(trade_id, 0))}")
-        if trade_id in state.shortfall:
-            lines.append(f"⚠️ {fmt.usdt(state.shortfall[trade_id])} sold beyond recorded holdings — "
-                         "no cost basis, booked at zero profit. Add the missing BUY if this is a gap.")
+    if state.profit.get(trade_id):
+        lines.append(f"Profit on this trade: {fmt.inr(state.profit[trade_id])}")
+    if trade_id in state.shortfall:
+        lines.append(f"ℹ️ {fmt.usdt(state.shortfall[trade_id])} sold ahead of buying — "
+                     "profit is booked when you BUY to cover it.")
     if before is None:
         lines.append(f"🆕 New wallet {fmt.short_addr(t['ours'])}: {fmt.usdt(after)}")
     else:
         lines.append(f"Wallet {fmt.short_addr(t['ours'])}: {fmt.usdt(before)} → {fmt.usdt(after)}")
-    lines.append(f"Total holdings: {fmt.usdt(state.inventory)} @ avg {fmt.inr(state.avg_cost)}")
+    lines.append(_position_line(state))
     lines.append(f"INR balance: {fmt.inr(inr_balance(db.all_trades()))}")
     await q.edit_message_text("\n".join(lines))
     return ConversationHandler.END
@@ -439,7 +446,7 @@ async def pnl(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"Today: {fmt.inr(t_profit)}\n"
         f"{now:%B}: {fmt.inr(m_profit)}\n"
         f"All time: {fmt.inr(a_profit)}\n\n"
-        f"Holding {fmt.usdt(state.inventory)} @ avg cost {fmt.inr(state.avg_cost)}\n"
+        f"{_position_line(state)}\n"
         f"INR balance: {fmt.inr(inr_balance(trades))}"
     )
 
@@ -455,10 +462,8 @@ async def holdings(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         for (chain, wallet), bal in sorted(per_wallet.items(), key=lambda kv: -kv[1]):
             if chain == code and bal != 0:
                 lines.append(f"   {fmt.short_addr(wallet)}  {fmt.usdt(bal)}")
-    lines.append(f"\nTotal: {fmt.usdt(state.inventory)}")
+    lines.append("\n" + _position_line(state))
     lines.append(f"INR balance: {fmt.inr(inr_balance(trades))}")
-    lines.append(f"Avg cost: {fmt.inr(state.avg_cost)}")
-    lines.append(f"Cost value: {fmt.inr(state.inventory * state.avg_cost)}")
     if any(v < 0 for v in per_wallet.values()):
         lines.append("\n⚠️ A negative wallet means more was sent from it than received into it "
                      "(e.g. you moved funds between your own wallets, or a BUY is missing).")
@@ -484,8 +489,8 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         line = (f"#{e.id} {e.created_at:%d %b %H:%M} {e.side} {CHAINS[e.chain][0]} "
                 f"{fmt.usdt(e.usdt)} @ {fmt.price(e.price_inr)} = {fmt.inr(e.inr)}")
-        if e.side == "SELL":
-            line += f" | P&L {fmt.inr(state.profit.get(e.id, 0))}"
+        if state.profit.get(e.id):
+            line += f" | P&L {fmt.inr(state.profit[e.id])}"
         cp = e.sending_address if e.side == "BUY" else e.receiving_address
         line += f"\n   wallet {fmt.short_addr(our_wallet(e))}" + (f" · counterparty {fmt.short_addr(cp)}" if cp else "")
         lines.append(line)

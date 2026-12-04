@@ -34,28 +34,39 @@ class Trade:
 
 @dataclass
 class LedgerState:
-    inventory: Decimal = D0          # USDT held (pooled across chains)
-    avg_cost: Decimal = D0           # INR per USDT
-    profit: dict[int, Decimal] = field(default_factory=dict)      # sell id -> profit INR
-    shortfall: dict[int, Decimal] = field(default_factory=dict)   # sell id -> USDT sold beyond holdings
+    inventory: Decimal = D0          # USDT position (pooled). Negative = sold ahead of buying (short).
+    avg_cost: Decimal = D0           # INR per USDT of the open position (avg sell price when short)
+    profit: dict[int, Decimal] = field(default_factory=dict)      # trade id -> profit booked by that trade
+    shortfall: dict[int, Decimal] = field(default_factory=dict)   # sell id -> USDT sold ahead of buying
 
 
 def replay(trades: list[Trade]) -> LedgerState:
+    """Weighted-average cost that also handles SELL-before-BUY.
+
+    Long position: a SELL books (sell price - avg cost) x qty.
+    Short position (sold before buying): a later BUY books (avg sell price - buy price) x qty.
+    """
     s = LedgerState()
     for t in sorted(trades, key=lambda t: (t.created_at, t.id)):
-        if t.side == "BUY":
-            new_inv = s.inventory + t.usdt
-            s.avg_cost = (s.inventory * s.avg_cost + t.usdt * t.price_inr) / new_inv
-            s.inventory = new_inv
-        else:
-            covered = min(t.usdt, s.inventory)
-            # USDT sold with no recorded buy has no cost basis: it books zero profit and is flagged.
-            s.profit[t.id] = (t.price_inr - s.avg_cost) * covered
-            if t.usdt > s.inventory:
-                s.shortfall[t.id] = t.usdt - s.inventory
-            s.inventory -= covered
-            if s.inventory == 0:
-                s.avg_cost = D0
+        d = t.usdt if t.side == "BUY" else -t.usdt
+        q, a, p = s.inventory, s.avg_cost, t.price_inr
+        if q == 0 or (q > 0) == (d > 0):
+            # opening / adding to a position in the same direction
+            s.avg_cost = (abs(q) * a + abs(d) * p) / (abs(q) + abs(d))
+            s.inventory = q + d
+            if t.side == "SELL":
+                s.profit[t.id] = D0
+                s.shortfall[t.id] = t.usdt
+            continue
+        closing = min(abs(d), abs(q))
+        s.profit[t.id] = closing * ((p - a) if q > 0 else (a - p))
+        s.inventory = q + d
+        if abs(d) > abs(q):                      # flipped through zero: remainder opens at this price
+            s.avg_cost = p
+            if t.side == "SELL":
+                s.shortfall[t.id] = abs(d) - abs(q)
+        elif s.inventory == 0:
+            s.avg_cost = D0
     return s
 
 
@@ -134,7 +145,7 @@ def summarize(trades: list[Trade], state: LedgerState) -> PeriodSummary:
             p.sells += 1
             p.sell_usdt += t.usdt
             p.sell_inr += t.inr
-            p.profit += state.profit.get(t.id, D0)
+        p.profit += state.profit.get(t.id, D0)
     return p
 
 

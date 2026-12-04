@@ -24,11 +24,30 @@ def test_weighted_average_profit():
     assert s.avg_cost == avg
 
 
-def test_oversell_is_flagged_and_zero_profit():
+def test_sell_before_buy_books_profit_on_cover():
     s = replay([tr(1, "BUY", 100, 88), tr(2, "SELL", 150, 90, days=1)])
-    assert s.profit[2] == D(2) * 100
-    assert s.shortfall[2] == 50
-    assert s.inventory == 0 and s.avg_cost == 0
+    assert s.profit[2] == D(2) * 100                  # 100 closed from holdings
+    assert s.shortfall[2] == 50 and s.inventory == -50 and s.avg_cost == 90
+    s = replay([tr(1, "BUY", 100, 88), tr(2, "SELL", 150, 90, days=1), tr(3, "BUY", 80, 87, days=2)])
+    assert s.profit[3] == D(3) * 50                   # buy covers the 50 sold ahead
+    assert s.inventory == 30 and s.avg_cost == 87     # remaining 30 is a fresh long at 87
+
+
+def test_jason_dec4_sequence():
+    """SELLs entered before BUYs: total must end at 0 and the covering BUYs carry the profit."""
+    t = [tr(1, "BUY", 500, 96, "ETH"), tr(2, "BUY", 273, 96, "SOL"),
+         tr(10, "SELL", 3025, "103.5", "ETH", days=1), tr(11, "SELL", 5190, "103.5", "ETH", days=1),
+         tr(12, "SELL", 1585, "103.5", "ETH", days=1), tr(13, "BUY", 4110, 96, "ETH", days=1),
+         tr(14, "BUY", 4917, 96, "ETH", days=1)]
+    t[3].created_at = t[2].created_at + timedelta(minutes=2)
+    t[4].created_at = t[2].created_at + timedelta(minutes=6)
+    t[5].created_at = t[2].created_at + timedelta(minutes=7)
+    t[6].created_at = t[2].created_at + timedelta(minutes=8)
+    s = replay(t)
+    assert s.inventory == 0
+    assert s.profit[10] == D("7.5") * 773
+    assert s.profit[13] + s.profit[14] == D("7.5") * 9027      # 67,702.50
+    assert sum(s.profit.values()) == D("7.5") * 9800
 
 
 def test_month_profit_uses_cost_from_earlier_month():

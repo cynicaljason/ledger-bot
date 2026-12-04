@@ -60,7 +60,7 @@ def test_screens_on_empty_ledger(env):
     sink, ctx, msg, cb = env
     for fn in (h.holdings, h.pnl, h.today, h.month, h.history, h.undo):
         run(fn(msg("x"), ctx))
-    assert "Total: 0.00 USDT" in sink[0]
+    assert "Total holdings: 0.00 USDT" in sink[0]
     assert "All time: ₹0.00" in sink[1]
 
 
@@ -118,7 +118,7 @@ def test_buy_sell_transfer_and_all_screens(env):
 
     run(h.holdings(msg("x"), ctx))
     out = sink[-1]
-    assert "Ethereum: 600.00 USDT" in out and "Tron: 0.00 USDT" in out and "Total: 600.00 USDT" in out
+    assert "Ethereum: 600.00 USDT" in out and "Tron: 0.00 USDT" in out and "Total holdings: 600.00 USDT" in out
     assert "INR balance: -₹52,500.00" in out                    # -88,500 + 36,000
 
     run(h.pnl(msg("x"), ctx))

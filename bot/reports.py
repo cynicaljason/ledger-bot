@@ -14,7 +14,7 @@ HEADERS = ["ID", "Date (IST)", "Side", "Chain", "USDT", "Price (INR)", "Total (I
 
 
 def _row(t: Trade, state: LedgerState) -> list:
-    profit = state.profit.get(t.id) if t.side == "SELL" else None
+    profit = state.profit.get(t.id)
     return [
         t.id,
         t.created_at.strftime("%Y-%m-%d %H:%M"),
@@ -25,7 +25,7 @@ def _row(t: Trade, state: LedgerState) -> list:
         round(float(t.inr), 2),
         t.receiving_address,
         t.sending_address,
-        round(float(profit), 2) if profit is not None else "",
+        round(float(profit), 2) if profit else "",
         t.note or "",
     ]
 
