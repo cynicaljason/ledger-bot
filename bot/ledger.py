@@ -83,9 +83,37 @@ class Transfer:
     note: str | None = None
 
 
-def inr_balance(trades: list[Trade], opening: Decimal = D0) -> Decimal:
-    """INR cash: BUY pays INR out (negative), SELL brings INR in (positive)."""
-    return opening + sum((t.inr if t.side == "SELL" else -t.inr for t in trades), D0)
+@dataclass
+class Loan:
+    """Money borrowed from / repaid to a person. Changes balances and debts, never profit."""
+    id: int
+    created_at: datetime
+    kind: str            # BORROW or REPAY
+    currency: str        # INR or USDT
+    person: str
+    chain: str | None    # USDT only, optional
+    wallet: str | None   # USDT only, optional
+    amount: Decimal
+    note: str | None = None
+
+    @property
+    def signed(self) -> Decimal:
+        return self.amount if self.kind == "BORROW" else -self.amount
+
+
+def inr_balance(trades: list[Trade], loans: list[Loan] = (), opening: Decimal = D0) -> Decimal:
+    """INR cash: BUY pays INR out, SELL brings INR in, borrowed INR in, repaid INR out."""
+    cash = sum((t.inr if t.side == "SELL" else -t.inr for t in trades), D0)
+    cash += sum((l.signed for l in loans if l.currency == "INR"), D0)
+    return opening + cash
+
+
+def outstanding(loans: list[Loan]) -> dict[tuple[str, str], Decimal]:
+    """(person, currency) -> amount still owed. Settled debts are dropped."""
+    out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
+    for l in loans:
+        out[(l.person, l.currency)] += l.signed
+    return {k: v for k, v in out.items() if v != 0}
 
 
 def our_wallet(t: Trade) -> str:
@@ -93,19 +121,24 @@ def our_wallet(t: Trade) -> str:
     return t.receiving_address if t.side == "BUY" else t.sending_address
 
 
-def holdings_by_wallet(trades: list[Trade], transfers: list[Transfer] = ()) -> dict[tuple[str, str], Decimal]:
+def holdings_by_wallet(trades: list[Trade], transfers: list[Transfer] = (),
+                       loans: list[Loan] = ()) -> dict[tuple[str, str], Decimal]:
     out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
     for t in trades:
         out[(t.chain, our_wallet(t))] += t.usdt if t.side == "BUY" else -t.usdt
     for x in transfers:
         out[(x.from_chain, x.from_address)] -= x.usdt
         out[(x.to_chain, x.to_address)] += x.usdt
+    for l in loans:
+        if l.currency == "USDT" and l.wallet:
+            out[(l.chain, l.wallet)] += l.signed
     return dict(out)
 
 
-def holdings_by_chain(trades: list[Trade], transfers: list[Transfer] = ()) -> dict[str, Decimal]:
+def holdings_by_chain(trades: list[Trade], transfers: list[Transfer] = (),
+                      loans: list[Loan] = ()) -> dict[str, Decimal]:
     out: dict[str, Decimal] = defaultdict(lambda: D0)
-    for (chain, _), bal in holdings_by_wallet(trades, transfers).items():
+    for (chain, _), bal in holdings_by_wallet(trades, transfers, loans).items():
         out[chain] += bal
     return dict(out)
 

@@ -134,3 +134,63 @@ def test_buy_sell_transfer_and_all_screens(env):
     run(h.undo(msg("x"), ctx))
     run(h.undo_confirm(cb("undo:trade:3"), ctx))
     assert sink[-1] == "Deleted #3."
+
+
+def test_borrow_repay_flow(env):
+    sink, ctx, msg, cb = env
+    # borrow 500 USDT from Ravi into a new Tron wallet
+    assert run(h.begin_borrow(msg("/borrow"), ctx)) == h.L_CUR
+    assert run(h.l_currency(cb("lc:USDT"), ctx)) == h.L_PERSON
+    assert run(h.l_person_text(msg("  Ravi  "), ctx)) == h.L_CHAIN
+    assert run(h.l_chain(cb("lch:TRON"), ctx)) == h.L_WALLET
+    assert run(h.l_wallet_text(msg(TRON_A), ctx)) == h.L_AMT
+    assert run(h.l_amount(msg("500"), ctx)) == h.L_CONFIRM
+    run(h.l_save(cb("lsave"), ctx))
+    assert "You owe Ravi: 500.00 USDT" in sink[-1] and "New wallet" in sink[-1]
+
+    # borrow 1,00,000 INR from Ravi (picked from buttons), no wallet step
+    run(h.begin_borrow(msg("/borrow"), ctx))
+    run(h.l_currency(cb("lc:INR"), ctx))
+    assert run(h.l_person_pick(cb("lp:0"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("100000"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+    assert "You owe Ravi: ₹1,00,000.00" in sink[-1] and "INR balance: ₹1,00,000.00" in sink[-1]
+
+    # borrow USDT with wallet skipped
+    run(h.begin_borrow(msg("/borrow"), ctx))
+    run(h.l_currency(cb("lc:USDT"), ctx))
+    run(h.l_person_text(msg("sam"), ctx))
+    assert run(h.l_skip(cb("lskip"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("50"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+
+    run(h.holdings(msg("x"), ctx))
+    out = sink[-1]
+    assert "Ravi: 500.00 USDT" in out and "Ravi: ₹1,00,000.00" in out and "sam: 50.00 USDT" in out
+    assert "Tron: 500.00 USDT" in out and "Own USDT (excluding borrowed): 0.00 USDT" in out
+    assert "Own INR (excluding borrowed): ₹0.00" in out
+
+    # repay 200 USDT to Ravi from the same wallet (picked)
+    assert run(h.begin_repay(msg("/repay"), ctx)) == h.R_PICK
+    idx = ctx.user_data["r_choices"].index(("Ravi", "USDT"))
+    assert run(h.r_pick(cb(f"rp:{idx}"), ctx)) == h.L_CHAIN
+    run(h.l_chain(cb("lch:TRON"), ctx))
+    assert run(h.l_wallet_pick(cb("lw:0"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("200"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+    assert "You owe Ravi: 300.00 USDT" in sink[-1] and "500.00 USDT → 300.00 USDT" in sink[-1]
+
+    # repay INR in full -> settled
+    run(h.begin_repay(msg("/repay"), ctx))
+    idx = ctx.user_data["r_choices"].index(("Ravi", "INR"))
+    assert run(h.r_pick(cb(f"rp:{idx}"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("100000"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+    assert "fully settled" in sink[-1]
+
+    run(h.history(msg("x"), ctx))
+    assert "REPAY to Ravi" in sink[-1] and "BORROW from sam" in sink[-1]
+    run(h.export(msg("x"), ctx))
+    run(h.undo(msg("x"), ctx))
+    run(h.undo_confirm(cb("undo:loan:5"), ctx))
+    assert sink[-1] == "Deleted L5."

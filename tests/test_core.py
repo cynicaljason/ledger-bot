@@ -4,7 +4,7 @@ from decimal import Decimal as D
 from bot import fmt
 from bot.config import IST
 from bot.db import Database
-from bot.ledger import Trade, Transfer, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
+from bot.ledger import Loan, Trade, Transfer, inr_balance, outstanding, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
 from bot.reports import write_statement
 from bot.validators import parse_positive_decimal, valid_address
 
@@ -89,7 +89,7 @@ def test_db_transfer_and_undo_order(tmp_path):
     csv_p, xlsx_p = write_statement(db.all_trades(), replay(db.all_trades()), str(tmp_path / "r"), "all",
                                     db.all_transfers())
     from openpyxl import load_workbook
-    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers"]
+    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers", "Borrow-Repay"]
 
 
 def test_month_range_december():
@@ -141,3 +141,16 @@ def test_app_builds(monkeypatch, tmp_path):
     from bot.main import build_app
     app = build_app()
     assert app.handlers
+
+
+def test_loans_change_balances_and_debts_not_profit():
+    buy = tr(1, "BUY", 1000, 90, "TRON")
+    b1 = Loan(1, T0, "BORROW", "USDT", "Ravi", "TRON", "TA", D(500))
+    b2 = Loan(2, T0, "BORROW", "INR", "Ravi", None, None, D(100000))
+    r1 = Loan(3, T0, "REPAY", "USDT", "Ravi", "TRON", "TA", D(200))
+    r2 = Loan(4, T0, "REPAY", "INR", "Ravi", None, None, D(100000))
+    loans = [b1, b2, r1, r2]
+    assert outstanding(loans) == {("Ravi", "USDT"): 300}          # INR fully settled -> dropped
+    assert holdings_by_wallet([buy], [], loans) == {("TRON", "r"): 1000, ("TRON", "TA"): 300}
+    assert inr_balance([buy], loans) == -90000
+    assert replay([buy]).inventory == 1000                           # own position unchanged

@@ -14,6 +14,8 @@ Private Telegram bot for recording USDT ⇄ INR trades and tracking profit.
 |---|---|
 | `/buy`, `/sell` | Guided entry: chain → amount → price → receiving address → sending address → confirm |
 | `/transfer` | Move USDT between your own wallets (same chain or bridged). Changes per-wallet balances only — not profit, not total |
+| `/borrow` | Money borrowed from a person: INR or USDT → name → (USDT: chain + wallet, or Skip) → amount |
+| `/repay` | Pick who you're paying back → (USDT: wallet or Skip) → amount. Shows what's still owed |
 | `/holdings` | USDT per chain and per wallet, total, average cost |
 | `/pnl` | Realized profit today / this month / all time |
 | `/today`, `/month [YYYY-MM]` | Buy/sell volume, average prices, profit |

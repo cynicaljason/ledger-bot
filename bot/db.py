@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
-from .ledger import Trade, Transfer
+from .ledger import Loan, Trade, Transfer
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -29,6 +29,17 @@ CREATE TABLE IF NOT EXISTS transfers (
     to_address   TEXT NOT NULL,
     usdt         TEXT NOT NULL,
     note         TEXT
+);
+CREATE TABLE IF NOT EXISTS loans (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('BORROW', 'REPAY')),
+    currency   TEXT NOT NULL CHECK (currency IN ('INR', 'USDT')),
+    person     TEXT NOT NULL,
+    chain      TEXT,
+    wallet     TEXT,
+    amount     TEXT NOT NULL,
+    note       TEXT
 );
 """
 
@@ -101,14 +112,56 @@ class Database:
             self._conn.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
             self._conn.commit()
 
-    def last_entry(self) -> tuple[str, Trade | Transfer] | None:
-        """Most recently recorded entry across trades and transfers."""
-        t, x = self.last_trade(), self.last_transfer()
-        if t is None and x is None:
+    # ----- loans (borrow / repay) -----
+
+    def add_loan(self, created_at: datetime, kind: str, currency: str, person: str,
+                 chain: str | None, wallet: str | None, amount: Decimal, note: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO loans (created_at, kind, currency, person, chain, wallet, amount, note) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (created_at.isoformat(timespec="seconds"), kind, currency, person, chain, wallet,
+                 str(amount), note),
+            )
+            self._conn.commit()
+            return cur.lastrowid
+
+    def all_loans(self) -> list[Loan]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM loans ORDER BY created_at, id").fetchall()
+        return [self._to_loan(r) for r in rows]
+
+    def last_loan(self) -> Loan | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM loans ORDER BY id DESC LIMIT 1").fetchone()
+        return self._to_loan(row) if row else None
+
+    def delete_loan(self, loan_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM loans WHERE id = ?", (loan_id,))
+            self._conn.commit()
+
+    def last_entry(self) -> tuple[str, Trade | Transfer | Loan] | None:
+        """Most recently recorded entry across trades, transfers and loans."""
+        candidates = [(k, e) for k, e in (("trade", self.last_trade()), ("transfer", self.last_transfer()),
+                                           ("loan", self.last_loan())) if e is not None]
+        if not candidates:
             return None
-        if x is None or (t is not None and t.created_at >= x.created_at):
-            return "trade", t
-        return "transfer", x
+        return max(candidates, key=lambda ke: ke[1].created_at)
+
+    @staticmethod
+    def _to_loan(r: sqlite3.Row) -> Loan:
+        return Loan(
+            id=r["id"],
+            created_at=datetime.fromisoformat(r["created_at"]),
+            kind=r["kind"],
+            currency=r["currency"],
+            person=r["person"],
+            chain=r["chain"],
+            wallet=r["wallet"],
+            amount=Decimal(r["amount"]),
+            note=r["note"],
+        )
 
     @staticmethod
     def _to_transfer(r: sqlite3.Row) -> Transfer:

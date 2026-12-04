@@ -12,7 +12,7 @@ from . import fmt
 from .config import IST, Config
 from .db import Database
 from .ledger import (
-    PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period, inr_balance, our_wallet, month_range, replay, summarize,
+    PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period, inr_balance, our_wallet, outstanding, Loan, month_range, replay, summarize,
 )
 from .reports import write_statement
 from .validators import CHAINS, parse_positive_decimal, valid_address
@@ -21,13 +21,15 @@ logger = logging.getLogger(__name__)
 
 CHAIN, AMOUNT, PRICE, OURS, OTHER, CONFIRM = range(6)
 T_FCHAIN, T_FROM, T_TCHAIN, T_TO, T_AMT, T_CONFIRM = range(10, 16)
+L_CUR, L_PERSON, L_CHAIN, L_WALLET, L_AMT, L_CONFIRM, R_PICK = range(20, 27)
 
 BTN_BUY, BTN_SELL, BTN_TRANSFER = "🟢 BUY", "🔴 SELL", "🔁 Transfer"
 BTN_HOLD, BTN_TODAY, BTN_MONTH, BTN_PNL = "💼 Holdings", "📅 Today", "🗓 Month", "📈 P&L"
 BTN_HIST, BTN_EXPORT = "📜 History", "📤 Export"
+BTN_BORROW, BTN_REPAY = "🤝 Borrow", "💸 Repay"
 
 MENU = ReplyKeyboardMarkup(
-    [[BTN_BUY, BTN_SELL, BTN_TRANSFER], [BTN_HOLD, BTN_PNL], [BTN_TODAY, BTN_MONTH], [BTN_HIST, BTN_EXPORT]],
+    [[BTN_BUY, BTN_SELL, BTN_TRANSFER], [BTN_BORROW, BTN_REPAY], [BTN_HOLD, BTN_PNL], [BTN_TODAY, BTN_MONTH], [BTN_HIST, BTN_EXPORT]],
     resize_keyboard=True,
 )
 
@@ -75,8 +77,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "USDT ⇄ INR ledger.\n\n"
         "BUY = you receive USDT, pay INR.\nSELL = you send USDT, receive INR.\n"
-        "TRANSFER = move USDT between your own wallets (no profit effect).\n\n"
-        "Commands: /buy /sell /transfer /holdings /pnl /today /month [YYYY-MM] "
+        "TRANSFER = move USDT between your own wallets (no profit effect).\n"
+        "BORROW / REPAY = money borrowed from someone (INR or USDT); shows what you owe.\n\n"
+        "Commands: /buy /sell /transfer /borrow /repay /holdings /pnl /today /month [YYYY-MM] "
         "/history [n] /export [YYYY-MM|all] /undo /cancel",
         reply_markup=MENU,
     )
@@ -87,15 +90,20 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def begin_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     text = (update.effective_message.text or "").lower()
     side = "BUY" if "buy" in text else "SELL"
-    ctx.user_data.pop("x", None)
+    for key in ("x", "l"):
+        ctx.user_data.pop(key, None)
     ctx.user_data["t"] = {"side": side, "other": ""}
     await update.effective_message.reply_text(f"{side} — choose chain:", reply_markup=_chain_kb("chain"))
     return CHAIN
 
 
-def _wallet_balance(ctx: ContextTypes.DEFAULT_TYPE, chain: str, wallet: str):
+def _balances(ctx: ContextTypes.DEFAULT_TYPE) -> dict:
     db = _db(ctx)
-    return holdings_by_wallet(db.all_trades(), db.all_transfers()).get((chain, wallet))
+    return holdings_by_wallet(db.all_trades(), db.all_transfers(), db.all_loans())
+
+
+def _wallet_balance(ctx: ContextTypes.DEFAULT_TYPE, chain: str, wallet: str):
+    return _balances(ctx).get((chain, wallet))
 
 
 def _ours_prompt(side: str, chain: str) -> str:
@@ -229,7 +237,7 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     else:
         lines.append(f"Wallet {fmt.short_addr(t['ours'])}: {fmt.usdt(before)} → {fmt.usdt(after)}")
     lines.append(_position_line(state))
-    lines.append(f"INR balance: {fmt.inr(inr_balance(db.all_trades()))}")
+    lines.append(f"INR balance: {fmt.inr(inr_balance(db.all_trades(), db.all_loans()))}")
     await q.edit_message_text("\n".join(lines))
     return ConversationHandler.END
 
@@ -237,21 +245,24 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 # ---------- transfer between own wallets ----------
 
 def _wallet_kb(ctx: ContextTypes.DEFAULT_TYPE, chain: str, exclude: str | None = None,
-               prefix: str = "xw") -> InlineKeyboardMarkup:
+               prefix: str = "xw", skip: str | None = None) -> InlineKeyboardMarkup:
     """Buttons for wallets already used on this chain, biggest balance first."""
-    db = _db(ctx)
-    balances = holdings_by_wallet(db.all_trades(), db.all_transfers())
+    balances = _balances(ctx)
     wallets = [(w, b) for (c, w), b in sorted(balances.items(), key=lambda kv: -kv[1])
                if c == chain and w != exclude][:8]
     ctx.user_data["x_choices"] = [w for w, _ in wallets]
     rows = [[InlineKeyboardButton(f"{fmt.short_addr(w)} · {fmt.usdt(b)}", callback_data=f"{prefix}:{i}")]
             for i, (w, b) in enumerate(wallets)]
-    rows.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
+    last = [InlineKeyboardButton("✖ Cancel", callback_data="cancel")]
+    if skip:
+        last.insert(0, InlineKeyboardButton("Skip", callback_data=skip))
+    rows.append(last)
     return InlineKeyboardMarkup(rows)
 
 
 async def begin_transfer(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    ctx.user_data.pop("t", None)
+    for key in ("t", "l"):
+        ctx.user_data.pop(key, None)
     ctx.user_data["x"] = {}
     await update.effective_message.reply_text("TRANSFER — from which chain?", reply_markup=_chain_kb("xfc"))
     return T_FCHAIN
@@ -345,8 +356,7 @@ async def x_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return T_AMT
     x = ctx.user_data["x"]
     x["usdt"] = value
-    db = _db(ctx)
-    bal = holdings_by_wallet(db.all_trades(), db.all_transfers()).get((x["from_chain"], x["from"]), 0)
+    bal = _balances(ctx).get((x["from_chain"], x["from"]), 0)
     warn = (f"\n⚠️ Wallet balance in the ledger is only {fmt.usdt(bal)}." if value > bal else "")
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="xsave"),
                                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
@@ -374,8 +384,217 @@ async def x_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
+# ---------- borrow / repay ----------
+
+def _amt(cur: str, v) -> str:
+    return fmt.usdt(v) if cur == "USDT" else fmt.inr(v)
+
+
+def _loan_desc(l: Loan) -> str:
+    verb = "BORROW from" if l.kind == "BORROW" else "REPAY to"
+    where = f" · {CHAINS[l.chain][0]} {fmt.short_addr(l.wallet)}" if l.wallet else ""
+    return f"{verb} {l.person}: {_amt(l.currency, l.amount)}{where}"
+
+
+def _owed(ctx: ContextTypes.DEFAULT_TYPE, person: str, cur: str):
+    return outstanding(_db(ctx).all_loans()).get((person, cur), 0)
+
+
+def _loan_chain_kb() -> InlineKeyboardMarkup:
+    kb = _chain_kb("lch").inline_keyboard
+    rows = [list(r) for r in kb[:-1]]
+    rows.append([InlineKeyboardButton("Skip wallet", callback_data="lskip"),
+                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def begin_borrow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    for key in ("t", "x"):
+        ctx.user_data.pop(key, None)
+    ctx.user_data["l"] = {"kind": "BORROW", "chain": None, "wallet": None}
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("💵 INR", callback_data="lc:INR"),
+                                InlineKeyboardButton("🪙 USDT", callback_data="lc:USDT")],
+                               [InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
+    await update.effective_message.reply_text("BORROW — INR or USDT?", reply_markup=kb)
+    return L_CUR
+
+
+async def l_currency(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    ctx.user_data["l"]["currency"] = q.data.split(":", 1)[1]
+    names = sorted({l.person for l in _db(ctx).all_loans()})[:8]
+    ctx.user_data["l_names"] = names
+    rows = [[InlineKeyboardButton(n, callback_data=f"lp:{i}")] for i, n in enumerate(names)]
+    rows.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
+    await q.edit_message_text(f"BORROW {ctx.user_data['l']['currency']}\n\nBorrow from? Type the name"
+                              + (" or pick one:" if names else ":"), reply_markup=InlineKeyboardMarkup(rows))
+    return L_PERSON
+
+
+async def _after_person(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    l = ctx.user_data["l"]
+    if l["currency"] == "USDT":
+        text, kb, nxt = (f"From {l['person']}\n\nWhich chain did the USDT arrive on? "
+                         "(or Skip wallet)"), _loan_chain_kb(), L_CHAIN
+    else:
+        text, kb, nxt = f"From {l['person']}\n\nINR amount?", None, L_AMT
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=kb)
+    else:
+        await update.message.reply_text(text, reply_markup=kb)
+    return nxt
+
+
+async def l_person_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    idx = int(update.callback_query.data.split(":", 1)[1])
+    ctx.user_data["l"]["person"] = ctx.user_data["l_names"][idx]
+    return await _after_person(update, ctx)
+
+
+async def l_person_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    name = " ".join(update.message.text.split())[:40]
+    if not name:
+        await update.message.reply_text("Type a name:")
+        return L_PERSON
+    # reuse the existing spelling if the name matches ignoring case
+    existing = {n.lower(): n for n in ctx.user_data.get("l_names", [])}
+    ctx.user_data["l"]["person"] = existing.get(name.lower(), name)
+    return await _after_person(update, ctx)
+
+
+async def l_chain(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    l = ctx.user_data["l"]
+    l["chain"] = q.data.split(":", 1)[1]
+    verb = "received it in" if l["kind"] == "BORROW" else "are repaying from"
+    await q.edit_message_text(f"{CHAINS[l['chain']][0]} — which of your wallets {verb}? "
+                              "Pick, type an address, or Skip:",
+                              reply_markup=_wallet_kb(ctx, l["chain"], prefix="lw", skip="lskip"))
+    return L_WALLET
+
+
+async def _ask_loan_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    l = ctx.user_data["l"]
+    where = f"Wallet: {l['wallet']}\n\n" if l["wallet"] else "No wallet\n\n"
+    extra = ""
+    if l["kind"] == "REPAY":
+        extra = f" (you owe {_amt(l['currency'], _owed(ctx, l['person'], l['currency']))})"
+    text = f"{where}{l['currency']} amount{extra}?"
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text)
+    else:
+        await update.message.reply_text(text)
+    return L_AMT
+
+
+async def l_wallet_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    idx = int(update.callback_query.data.split(":", 1)[1])
+    ctx.user_data["l"]["wallet"] = ctx.user_data["x_choices"][idx]
+    return await _ask_loan_amount(update, ctx)
+
+
+async def l_wallet_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    addr = update.message.text.strip()
+    chain = ctx.user_data["l"]["chain"]
+    if not valid_address(chain, addr):
+        await update.message.reply_text(f"That isn't a valid {CHAINS[chain][0]} address. Try again:")
+        return L_WALLET
+    ctx.user_data["l"]["wallet"] = addr
+    return await _ask_loan_amount(update, ctx)
+
+
+async def l_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    ctx.user_data["l"].update(chain=None, wallet=None)
+    return await _ask_loan_amount(update, ctx)
+
+
+async def l_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    value = parse_positive_decimal(update.message.text)
+    if value is None:
+        await update.message.reply_text("Enter a positive number, e.g. 50000")
+        return L_AMT
+    l = ctx.user_data["l"]
+    l["amount"] = value
+    cur = l["currency"]
+    lines = [f"Confirm {l['kind']}",
+             f"{'From' if l['kind'] == 'BORROW' else 'To'}: {l['person']}",
+             f"Amount: {_amt(cur, value)}"]
+    if l["wallet"]:
+        lines.append(f"Wallet: {l['wallet']} ({CHAINS[l['chain']][0]})")
+    if l["kind"] == "REPAY":
+        owed = _owed(ctx, l["person"], cur)
+        if value > owed:
+            lines.append(f"\n⚠️ More than you owe ({_amt(cur, owed)}).")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="lsave"),
+                                InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
+    await update.message.reply_text("\n".join(lines), reply_markup=kb)
+    return L_CONFIRM
+
+
+async def l_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    l = ctx.user_data.pop("l")
+    for key in ("l_names", "r_choices", "x_choices"):
+        ctx.user_data.pop(key, None)
+    db = _db(ctx)
+    before = _wallet_balance(ctx, l["chain"], l["wallet"]) if l["wallet"] else None
+    lid = db.add_loan(_now(), l["kind"], l["currency"], l["person"], l["chain"], l["wallet"], l["amount"])
+    cur = l["currency"]
+    owed = _owed(ctx, l["person"], cur)
+    verb = "Borrowed" if l["kind"] == "BORROW" else "Repaid"
+    prep = "from" if l["kind"] == "BORROW" else "to"
+    lines = [f"✅ Saved L{lid}: {verb} {_amt(cur, l['amount'])} {prep} {l['person']}"]
+    lines.append(f"You owe {l['person']}: {_amt(cur, owed)}" if owed > 0
+                 else f"✅ {l['person']} fully settled ({cur})" if owed == 0
+                 else f"⚠️ You overpaid {l['person']} by {_amt(cur, -owed)}")
+    if l["wallet"]:
+        after = _wallet_balance(ctx, l["chain"], l["wallet"])
+        if before is None:
+            lines.append(f"🆕 New wallet {fmt.short_addr(l['wallet'])}: {fmt.usdt(after)}")
+        else:
+            lines.append(f"Wallet {fmt.short_addr(l['wallet'])}: {fmt.usdt(before)} → {fmt.usdt(after)}")
+    if cur == "INR":
+        lines.append(f"INR balance: {fmt.inr(inr_balance(db.all_trades(), db.all_loans()))}")
+    await q.edit_message_text("\n".join(lines))
+    return ConversationHandler.END
+
+
+async def begin_repay(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    for key in ("t", "x", "l"):
+        ctx.user_data.pop(key, None)
+    debts = [(k, v) for k, v in sorted(outstanding(_db(ctx).all_loans()).items()) if v > 0]
+    if not debts:
+        await update.effective_message.reply_text("You don't owe anyone. 🎉")
+        return ConversationHandler.END
+    ctx.user_data["r_choices"] = [k for k, _ in debts]
+    rows = [[InlineKeyboardButton(f"{p} · {_amt(c, v)}", callback_data=f"rp:{i}")]
+            for i, ((p, c), v) in enumerate(debts[:10])]
+    rows.append([InlineKeyboardButton("✖ Cancel", callback_data="cancel")])
+    await update.effective_message.reply_text("REPAY — who are you paying back?",
+                                              reply_markup=InlineKeyboardMarkup(rows))
+    return R_PICK
+
+
+async def r_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    person, cur = ctx.user_data["r_choices"][int(q.data.split(":", 1)[1])]
+    ctx.user_data["l"] = {"kind": "REPAY", "currency": cur, "person": person, "chain": None, "wallet": None}
+    if cur == "USDT":
+        await q.edit_message_text(f"Repay {person} (USDT)\n\nWhich chain are you sending from? (or Skip wallet)",
+                                  reply_markup=_loan_chain_kb())
+        return L_CHAIN
+    return await _ask_loan_amount(update, ctx)
+
+
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    for key in ("t", "x", "x_choices"):
+    for key in ("t", "x", "x_choices", "l", "l_names", "r_choices"):
         ctx.user_data.pop(key, None)
     if update.callback_query:
         await update.callback_query.answer()
@@ -447,23 +666,34 @@ async def pnl(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"{now:%B}: {fmt.inr(m_profit)}\n"
         f"All time: {fmt.inr(a_profit)}\n\n"
         f"{_position_line(state)}\n"
-        f"INR balance: {fmt.inr(inr_balance(trades))}"
+        f"INR balance: {fmt.inr(inr_balance(trades, _db(ctx).all_loans()))}"
     )
 
 
 async def holdings(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    trades, transfers = _db(ctx).all_trades(), _db(ctx).all_transfers()
+    db = _db(ctx)
+    trades, transfers, loans = db.all_trades(), db.all_transfers(), db.all_loans()
     state = replay(trades)
-    per_chain = holdings_by_chain(trades, transfers)
-    per_wallet = holdings_by_wallet(trades, transfers)
-    lines = ["💼 Holdings (net bought − sold)"]
+    per_chain = holdings_by_chain(trades, transfers, loans)
+    per_wallet = holdings_by_wallet(trades, transfers, loans)
+    debts = outstanding(loans)
+    lines = ["💼 Holdings (in your wallets)"]
     for code, (name, _) in CHAINS.items():
         lines.append(f"\n{name}: {fmt.usdt(per_chain.get(code, 0))}")
         for (chain, wallet), bal in sorted(per_wallet.items(), key=lambda kv: -kv[1]):
             if chain == code and bal != 0:
                 lines.append(f"   {fmt.short_addr(wallet)}  {fmt.usdt(bal)}")
-    lines.append("\n" + _position_line(state))
-    lines.append(f"INR balance: {fmt.inr(inr_balance(trades))}")
+    owed_usdt = sum((v for (_, c), v in debts.items() if c == "USDT"), start=0)
+    owed_inr = sum((v for (_, c), v in debts.items() if c == "INR"), start=0)
+    lines.append(f"\nIn wallets: {fmt.usdt(sum(per_wallet.values(), start=0))}")
+    lines.append(f"INR balance: {fmt.inr(inr_balance(trades, loans))}")
+    if debts:
+        lines.append("\n🤝 You owe")
+        for (person, cur), amt in sorted(debts.items()):
+            lines.append(f"   {person}: {fmt.usdt(amt) if cur == 'USDT' else fmt.inr(amt)}")
+        lines.append(f"\nOwn USDT (excluding borrowed): {fmt.usdt(state.inventory)}")
+        lines.append(f"Own INR (excluding borrowed): {fmt.inr(inr_balance(trades, loans) - owed_inr)}")
+    lines.append(_position_line(state))
     if any(v < 0 for v in per_wallet.values()):
         lines.append("\n⚠️ A negative wallet means more was sent from it than received into it "
                      "(e.g. you moved funds between your own wallets, or a BUY is missing).")
@@ -474,14 +704,17 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     n = 10
     if ctx.args and ctx.args[0].isdigit():
         n = max(1, min(50, int(ctx.args[0])))
-    trades, transfers = _db(ctx).all_trades(), _db(ctx).all_transfers()
-    if not trades and not transfers:
+    trades, transfers, loans = _db(ctx).all_trades(), _db(ctx).all_transfers(), _db(ctx).all_loans()
+    if not trades and not transfers and not loans:
         await update.effective_message.reply_text("No entries yet.")
         return
     state = replay(trades)
-    entries = sorted(list(trades) + list(transfers), key=lambda e: e.created_at)[-n:]
+    entries = sorted(list(trades) + list(transfers) + list(loans), key=lambda e: e.created_at)[-n:]
     lines = [f"📜 Last {len(entries)} entries"]
     for e in reversed(entries):
+        if isinstance(e, Loan):
+            lines.append(f"L{e.id} {e.created_at:%d %b %H:%M} {_loan_desc(e)}")
+            continue
         if isinstance(e, Transfer):
             lines.append(f"T{e.id} {e.created_at:%d %b %H:%M} TRANSFER {fmt.usdt(e.usdt)}\n"
                          f"   {fmt.short_addr(e.from_address)} ({CHAINS[e.from_chain][0]}) → "
@@ -502,16 +735,17 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 def build_statement(ctx_or_app_data: dict, label: str) -> tuple[str, str]:
     db: Database = ctx_or_app_data["db"]
     cfg: Config = ctx_or_app_data["config"]
-    trades, transfers = db.all_trades(), db.all_transfers()
+    trades, transfers, loans = db.all_trades(), db.all_transfers(), db.all_loans()
     state = replay(trades)
     if label == "all":
-        period, period_x = trades, transfers
+        period, period_x, period_l = trades, transfers, loans
     else:
         y, m = map(int, label.split("-"))
         start, end = month_range(y, m)
         period = in_period(trades, start, end)
         period_x = [x for x in transfers if start <= x.created_at < end]
-    return write_statement(period, state, cfg.reports_dir, label, period_x)
+        period_l = [l for l in loans if start <= l.created_at < end]
+    return write_statement(period, state, cfg.reports_dir, label, period_x, period_l, outstanding(loans))
 
 
 async def export(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -550,7 +784,9 @@ async def undo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text("Nothing to undo.")
         return
     kind, e = last
-    if kind == "trade":
+    if kind == "loan":
+        desc = f"L{e.id} {_loan_desc(e)} ({e.created_at:%d %b %H:%M})"
+    elif kind == "trade":
         desc = (f"#{e.id} {e.side} {CHAINS[e.chain][0]} {fmt.usdt(e.usdt)} "
                 f"@ {fmt.price(e.price_inr)} ({e.created_at:%d %b %H:%M})")
     else:
@@ -574,7 +810,10 @@ async def undo_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if last is None or last[0] != kind or last[1].id != entry_id:
         await q.edit_message_text("That's no longer the last entry — nothing deleted.")
         return
-    if kind == "trade":
+    if kind == "loan":
+        db.delete_loan(entry_id)
+        await q.edit_message_text(f"Deleted L{entry_id}.")
+    elif kind == "trade":
         db.delete_trade(entry_id)
         await q.edit_message_text(f"Deleted #{entry_id}.")
     else:
@@ -600,7 +839,7 @@ def register(app: Application) -> None:
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, owner_gate), group=-1)
 
-    menu_texts = [BTN_BUY, BTN_SELL, BTN_TRANSFER, BTN_HOLD, BTN_TODAY, BTN_MONTH, BTN_PNL, BTN_HIST, BTN_EXPORT]
+    menu_texts = [BTN_BUY, BTN_SELL, BTN_TRANSFER, BTN_BORROW, BTN_REPAY, BTN_HOLD, BTN_TODAY, BTN_MONTH, BTN_PNL, BTN_HIST, BTN_EXPORT]
     text = filters.TEXT & ~filters.COMMAND & ~filters.Text(menu_texts)
     # One conversation for trades and transfers, so starting one resets the other.
     conv = ConversationHandler(
@@ -609,6 +848,10 @@ def register(app: Application) -> None:
             MessageHandler(filters.Text([BTN_BUY, BTN_SELL]), begin_trade),
             CommandHandler("transfer", begin_transfer),
             MessageHandler(filters.Text([BTN_TRANSFER]), begin_transfer),
+            CommandHandler("borrow", begin_borrow),
+            MessageHandler(filters.Text([BTN_BORROW]), begin_borrow),
+            CommandHandler("repay", begin_repay),
+            MessageHandler(filters.Text([BTN_REPAY]), begin_repay),
         ],
         states={
             CHAIN: [CallbackQueryHandler(got_chain, pattern=r"^chain:")],
@@ -623,6 +866,14 @@ def register(app: Application) -> None:
             T_TO: [CallbackQueryHandler(x_to_pick, pattern=r"^xw:"), MessageHandler(text, x_to_text)],
             T_AMT: [MessageHandler(text, x_amount)],
             T_CONFIRM: [CallbackQueryHandler(x_save, pattern=r"^xsave$")],
+            L_CUR: [CallbackQueryHandler(l_currency, pattern=r"^lc:")],
+            L_PERSON: [CallbackQueryHandler(l_person_pick, pattern=r"^lp:"), MessageHandler(text, l_person_text)],
+            L_CHAIN: [CallbackQueryHandler(l_chain, pattern=r"^lch:"), CallbackQueryHandler(l_skip, pattern=r"^lskip$")],
+            L_WALLET: [CallbackQueryHandler(l_wallet_pick, pattern=r"^lw:"),
+                       CallbackQueryHandler(l_skip, pattern=r"^lskip$"), MessageHandler(text, l_wallet_text)],
+            L_AMT: [MessageHandler(text, l_amount)],
+            L_CONFIRM: [CallbackQueryHandler(l_save, pattern=r"^lsave$")],
+            R_PICK: [CallbackQueryHandler(r_pick, pattern=r"^rp:")],
         },
         fallbacks=[CommandHandler("cancel", cancel), CallbackQueryHandler(cancel, pattern=r"^cancel$")],
         allow_reentry=True,
