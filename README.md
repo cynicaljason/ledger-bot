@@ -16,15 +16,25 @@ Private Telegram bot for recording USDT ⇄ INR trades and tracking profit.
 | `/transfer` | Move USDT between your own wallets (same chain or bridged). Changes per-wallet balances only — not profit, not total |
 | `/borrow` | Money borrowed from a person: INR or USDT → name → (USDT: chain + wallet, or Skip) → amount |
 | `/repay` | Pick who you're paying back → (USDT: wallet or Skip) → amount. Shows what's still owed |
-| `/holdings` | USDT per chain and per wallet, total, average cost |
+| `/lend` | Money you lent: INR or USDT → name → (USDT: wallet or Skip) → amount |
+| `/collect` | Pick who paid you back → (USDT: wallet or Skip) → amount |
+| `/inr` | Your own INR deposit or withdrawal (keeps INR balance matching the bank) |
+| `/holdings` | USDT per chain and per wallet, INR balance, who you owe, who owes you |
 | `/pnl` | Realized profit today / this month / all time |
 | `/today`, `/month [YYYY-MM]` | Buy/sell volume, average prices, profit |
 | `/history [n]` | Last n trades (default 10) |
 | `/export [YYYY-MM\|all]` | Excel + CSV statement, saved on the server and sent to you |
-| `/undo` | Delete the most recent entry (for typos) |
+| `/delete <id>` | Delete any entry: `12` = trade #12, `T1` = transfer, `L3` = borrow/lend, `C2` = INR deposit |
+| `/undo` | Delete the most recent entry |
+| `/backup` | Send the full ledger database file now |
 | `/cancel` | Abort the entry in progress |
 
-On the 1st of every month at 00:05 IST the bot saves last month's statement to `data/reports/YYYY-MM/` and sends you the Excel file.
+Automatic messages:
+- **Daily 11:00 pm IST** – summary of the day (only on days with entries).
+- **Sunday 11:30 pm IST** – backup of the full ledger database file.
+- **1st of month 00:05 IST** – last month's Excel statement (also saved to `data/reports/YYYY-MM/`).
+
+To restore from a backup file: stop the bot, copy the file to `data/ledger.db`, start the bot.
 
 ## Deploy on the DigitalOcean server
 

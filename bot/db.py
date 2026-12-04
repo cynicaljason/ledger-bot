@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
-from .ledger import Loan, Trade, Transfer
+from .ledger import Cash, Loan, Trade, Transfer
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS transfers (
 CREATE TABLE IF NOT EXISTS loans (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
-    kind       TEXT NOT NULL CHECK (kind IN ('BORROW', 'REPAY')),
+    kind       TEXT NOT NULL CHECK (kind IN ('BORROW', 'REPAY', 'LEND', 'COLLECT')),
     currency   TEXT NOT NULL CHECK (currency IN ('INR', 'USDT')),
     person     TEXT NOT NULL,
     chain      TEXT,
@@ -41,6 +41,31 @@ CREATE TABLE IF NOT EXISTS loans (
     amount     TEXT NOT NULL,
     note       TEXT
 );
+CREATE TABLE IF NOT EXISTS cash (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW')),
+    amount     TEXT NOT NULL,
+    note       TEXT
+);
+"""
+
+# Older databases created the loans table allowing only BORROW/REPAY. Rebuild it, keeping every row.
+_MIGRATE_LOANS = """
+ALTER TABLE loans RENAME TO loans_old;
+CREATE TABLE loans (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('BORROW', 'REPAY', 'LEND', 'COLLECT')),
+    currency   TEXT NOT NULL CHECK (currency IN ('INR', 'USDT')),
+    person     TEXT NOT NULL,
+    chain      TEXT,
+    wallet     TEXT,
+    amount     TEXT NOT NULL,
+    note       TEXT
+);
+INSERT INTO loans SELECT * FROM loans_old;
+DROP TABLE loans_old;
 """
 
 
@@ -52,8 +77,12 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock:
+            row = self._conn.execute("SELECT sql FROM sqlite_master WHERE name = 'loans'").fetchone()
+            if row and "LEND" not in row[0]:
+                self._conn.executescript(_MIGRATE_LOANS)
             self._conn.executescript(SCHEMA)
             self._conn.commit()
+        self.path = path
 
     def add_trade(self, created_at: datetime, side: str, chain: str, usdt: Decimal,
                   price_inr: Decimal, receiving_address: str, sending_address: str,
@@ -141,13 +170,54 @@ class Database:
             self._conn.execute("DELETE FROM loans WHERE id = ?", (loan_id,))
             self._conn.commit()
 
-    def last_entry(self) -> tuple[str, Trade | Transfer | Loan] | None:
-        """Most recently recorded entry across trades, transfers and loans."""
-        candidates = [(k, e) for k, e in (("trade", self.last_trade()), ("transfer", self.last_transfer()),
-                                           ("loan", self.last_loan())) if e is not None]
+    # ----- INR deposits / withdrawals -----
+
+    def add_cash(self, created_at: datetime, kind: str, amount: Decimal, note: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute("INSERT INTO cash (created_at, kind, amount, note) VALUES (?,?,?,?)",
+                                     (created_at.isoformat(timespec="seconds"), kind, str(amount), note))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def all_cash(self) -> list[Cash]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM cash ORDER BY created_at, id").fetchall()
+        return [Cash(r["id"], datetime.fromisoformat(r["created_at"]), r["kind"], Decimal(r["amount"]), r["note"])
+                for r in rows]
+
+    # ----- generic lookup / delete by kind -----
+
+    _TABLES = {"trade": "trades", "transfer": "transfers", "loan": "loans", "cash": "cash"}
+
+    def get_entry(self, kind: str, entry_id: int):
+        loaders = {"trade": self.all_trades, "transfer": self.all_transfers, "loan": self.all_loans,
+                   "cash": self.all_cash}
+        return next((e for e in loaders[kind]() if e.id == entry_id), None)
+
+    def delete_entry(self, kind: str, entry_id: int) -> None:
+        with self._lock:
+            self._conn.execute(f"DELETE FROM {self._TABLES[kind]} WHERE id = ?", (entry_id,))
+            self._conn.commit()
+
+    def last_entry(self) -> tuple[str, object] | None:
+        """Most recently recorded entry across all tables."""
+        candidates = []
+        for kind, table in self._TABLES.items():
+            with self._lock:
+                row = self._conn.execute(f"SELECT id FROM {table} ORDER BY id DESC LIMIT 1").fetchone()
+            if row:
+                candidates.append((kind, self.get_entry(kind, row["id"])))
         if not candidates:
             return None
         return max(candidates, key=lambda ke: ke[1].created_at)
+
+    def snapshot(self, dest: str) -> str:
+        """Consistent copy of the database file (safe while the bot is running)."""
+        target = sqlite3.connect(dest)
+        with self._lock:
+            self._conn.backup(target)
+        target.close()
+        return dest
 
     @staticmethod
     def _to_loan(r: sqlite3.Row) -> Loan:

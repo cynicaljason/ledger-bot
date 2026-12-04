@@ -91,7 +91,7 @@ def test_buy_sell_transfer_and_all_screens(env):
     run(h.save_trade(cb("save"), ctx))
     assert "1,000.00 USDT → 1,100.00 USDT" in sink[-1]
     run(h.undo(msg("x"), ctx))
-    run(h.undo_confirm(cb("undo:trade:2"), ctx))
+    run(h.delete_confirm(cb("del:trade:2"), ctx))
     assert sink[-1] == "Deleted #2."
 
     # Bridge 1000 Tron -> Ethereum wallet B
@@ -132,7 +132,7 @@ def test_buy_sell_transfer_and_all_screens(env):
 
     # undo removes the SELL (the latest entry)
     run(h.undo(msg("x"), ctx))
-    run(h.undo_confirm(cb("undo:trade:3"), ctx))
+    run(h.delete_confirm(cb("del:trade:3"), ctx))
     assert sink[-1] == "Deleted #3."
 
 
@@ -167,8 +167,8 @@ def test_borrow_repay_flow(env):
     run(h.holdings(msg("x"), ctx))
     out = sink[-1]
     assert "Ravi: 500.00 USDT" in out and "Ravi: ₹1,00,000.00" in out and "sam: 50.00 USDT" in out
-    assert "Tron: 500.00 USDT" in out and "Own USDT (excluding borrowed): 0.00 USDT" in out
-    assert "Own INR (excluding borrowed): ₹0.00" in out
+    assert "Tron: 500.00 USDT" in out and "Own USDT (after debts & loans): 0.00 USDT" in out
+    assert "Own INR (after debts & loans): ₹0.00" in out
 
     # repay 200 USDT to Ravi from the same wallet (picked)
     assert run(h.begin_repay(msg("/repay"), ctx)) == h.R_PICK
@@ -192,5 +192,79 @@ def test_borrow_repay_flow(env):
     assert "REPAY to Ravi" in sink[-1] and "BORROW from sam" in sink[-1]
     run(h.export(msg("x"), ctx))
     run(h.undo(msg("x"), ctx))
-    run(h.undo_confirm(cb("undo:loan:5"), ctx))
+    run(h.delete_confirm(cb("del:loan:5"), ctx))
     assert sink[-1] == "Deleted L5."
+
+
+def test_lend_collect_cash_delete_and_jobs(env):
+    sink, ctx, msg, cb = env
+    sent = []
+    async def send_message(chat_id, text, **kw): sent.append(text)
+    async def send_document(chat_id, f, **kw): sent.append(f"DOC:{kw.get('filename')}")
+    ctx.bot = SimpleNamespace(send_message=send_message, send_document=send_document)
+
+    # nothing recorded yet -> daily summary stays silent
+    run(h.daily_summary_job(ctx))
+    assert sent == []
+
+    # deposit own INR
+    assert run(h.begin_cash(msg("/inr"), ctx)) == h.C_KIND
+    assert run(h.c_kind(cb("ck:DEPOSIT"), ctx)) == h.C_AMT
+    assert run(h.c_amount(msg("5,00,000"), ctx)) == h.C_CONFIRM
+    run(h.c_save(cb("csave"), ctx))
+    assert "INR balance: ₹5,00,000.00" in sink[-1]
+
+    # lend 50,000 INR to Amit, collect 20,000
+    assert run(h.begin_lend(msg("/lend"), ctx)) == h.L_CUR
+    run(h.l_currency(cb("lc:INR"), ctx))
+    assert "Lend to?" in sink[-1]
+    assert run(h.l_person_text(msg("Amit"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("50000"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+    assert "Amit owes you: ₹50,000.00" in sink[-1] and "INR balance: ₹4,50,000.00" in sink[-1]
+
+    assert run(h.begin_collect(msg("/collect"), ctx)) == h.R_PICK
+    assert run(h.r_pick(cb("rp:0"), ctx)) == h.L_AMT
+    run(h.l_amount(msg("20000"), ctx))
+    run(h.l_save(cb("lsave"), ctx))
+    assert "Amit owes you: ₹30,000.00" in sink[-1]
+
+    run(h.holdings(msg("x"), ctx))
+    out = sink[-1]
+    assert "Owed to you" in out and "Amit: ₹30,000.00" in out and "INR balance: ₹4,70,000.00" in out
+    assert "Own INR (after debts & loans): ₹5,00,000.00" in out
+
+    # repay with nobody owed
+    assert run(h.begin_repay(msg("/repay"), ctx)) == h.ConversationHandler.END
+
+    # delete the deposit (not the latest entry) by reference
+    ctx.args = ["c1"]
+    run(h.delete(msg("/delete c1"), ctx))
+    assert "INR DEPOSIT" in sink[-1]
+    run(h.delete_confirm(cb("del:cash:1"), ctx))
+    assert sink[-1] == "Deleted C1."
+    ctx.args = ["T99"]
+    run(h.delete(msg("/delete T99"), ctx))
+    assert sink[-1] == "No entry T99."
+    ctx.args = []
+    run(h.delete(msg("/delete"), ctx))
+    assert sink[-1].startswith("Usage")
+
+    # daily summary now has entries; backup sends a file
+    run(h.daily_summary_job(ctx))
+    assert "Daily summary" in sent[-1] and "Other entries today: 2" in sent[-1]
+    run(h.weekly_backup_job(ctx))
+    assert sent[-1].startswith("DOC:ledger_backup_")
+
+
+def test_parse_entry_ref():
+    p = h.parse_entry_ref
+    assert p("12") == ("trade", 12) and p("#12") == ("trade", 12)
+    assert p("t1") == ("transfer", 1) and p("L3") == ("loan", 3) and p("C2") == ("cash", 2)
+    assert p("x") is None and p("T") is None
+
+
+def test_menu_has_no_month_or_export():
+    labels = [b.text for row in h.MENU.keyboard for b in row]
+    assert not any("Month" in l or "Export" in l for l in labels)
+    assert set(h.MENU_TEXTS) == set(labels)

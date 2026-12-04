@@ -4,7 +4,7 @@ from decimal import Decimal as D
 from bot import fmt
 from bot.config import IST
 from bot.db import Database
-from bot.ledger import Loan, Trade, Transfer, inr_balance, outstanding, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
+from bot.ledger import Cash, Loan, Trade, Transfer, inr_balance, outstanding, receivables, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
 from bot.reports import write_statement
 from bot.validators import parse_positive_decimal, valid_address
 
@@ -89,7 +89,7 @@ def test_db_transfer_and_undo_order(tmp_path):
     csv_p, xlsx_p = write_statement(db.all_trades(), replay(db.all_trades()), str(tmp_path / "r"), "all",
                                     db.all_transfers())
     from openpyxl import load_workbook
-    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers", "Borrow-Repay"]
+    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers", "Borrow-Repay", "INR Deposits"]
 
 
 def test_month_range_december():
@@ -154,3 +154,44 @@ def test_loans_change_balances_and_debts_not_profit():
     assert holdings_by_wallet([buy], [], loans) == {("TRON", "r"): 1000, ("TRON", "TA"): 300}
     assert inr_balance([buy], loans) == -90000
     assert replay([buy]).inventory == 1000                           # own position unchanged
+
+
+def test_lend_collect_and_cash():
+    lend = Loan(1, T0, "LEND", "INR", "Amit", None, None, D(50000))
+    coll = Loan(2, T0, "COLLECT", "INR", "Amit", None, None, D(20000))
+    ul = Loan(3, T0, "LEND", "USDT", "Amit", "TRON", "TA", D(100))
+    dep = Cash(1, T0, "DEPOSIT", D(500000))
+    wd = Cash(2, T0, "WITHDRAW", D(100000))
+    loans = [lend, coll, ul]
+    assert receivables(loans) == {("Amit", "INR"): 30000, ("Amit", "USDT"): 100}
+    assert outstanding(loans) == {}
+    assert inr_balance([], loans, [dep, wd]) == 500000 - 100000 - 50000 + 20000
+    assert holdings_by_wallet([], [], loans) == {("TRON", "TA"): -100}
+
+
+def test_migrates_old_loans_table(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript("""CREATE TABLE loans (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('BORROW', 'REPAY')), currency TEXT NOT NULL CHECK (currency IN ('INR', 'USDT')),
+        person TEXT NOT NULL, chain TEXT, wallet TEXT, amount TEXT NOT NULL, note TEXT);
+        INSERT INTO loans (created_at, kind, currency, person, amount) VALUES ('2026-12-04T18:00:00+05:30','BORROW','INR','Ravi','1000');""")
+    con.commit(); con.close()
+    db = Database(path)
+    assert [l.person for l in db.all_loans()] == ["Ravi"]          # old row kept
+    db.add_loan(T0, "LEND", "INR", "Amit", None, None, D(5))        # new kinds allowed
+    assert len(db.all_loans()) == 2
+
+
+def test_delete_any_entry_and_snapshot(tmp_path):
+    db = Database(str(tmp_path / "l.db"))
+    db.add_trade(T0, "BUY", "TRON", D(10), D(88), "TA", "")
+    db.add_trade(T0 + timedelta(minutes=1), "SELL", "TRON", D(4), D(90), "", "TA")
+    db.add_cash(T0 + timedelta(minutes=2), "DEPOSIT", D(1000))
+    db.delete_entry("trade", 1)                                      # not the latest
+    assert [t.id for t in db.all_trades()] == [2]
+    assert db.last_entry()[0] == "cash"
+    import sqlite3
+    snap = db.snapshot(str(tmp_path / "snap.db"))
+    assert sqlite3.connect(snap).execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1

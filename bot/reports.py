@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
-from .ledger import LedgerState, Loan, Trade, Transfer, summarize
+from .ledger import Cash, LedgerState, Loan, Trade, Transfer, summarize
 from .validators import CHAINS
 
 HEADERS = ["ID", "Date (IST)", "Side", "Chain", "USDT", "Price (INR)", "Total (INR)",
@@ -32,7 +32,8 @@ def _row(t: Trade, state: LedgerState) -> list:
 
 def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
                     label: str, transfers: list[Transfer] = (), loans: list[Loan] = (),
-                    debts: dict | None = None) -> tuple[str, str]:
+                    debts: dict | None = None, owed_to_me: dict | None = None,
+                    cash: list[Cash] = ()) -> tuple[str, str]:
     """Write <reports_dir>/<label>/statement_<label>.{csv,xlsx}; return both paths."""
     folder = os.path.join(reports_dir, label)
     os.makedirs(folder, exist_ok=True)
@@ -96,14 +97,24 @@ def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
     for l in loans:
         ls.append([l.id, l.created_at.strftime("%Y-%m-%d %H:%M"), l.kind, l.person, l.currency,
                    float(l.amount), CHAINS[l.chain][0] if l.chain else "", l.wallet or "", l.note or ""])
-    if debts:
-        ls.append([])
-        ls.append(["Still owed (as of export)"])
-        ls.cell(row=ls.max_row, column=1).font = Font(bold=True)
-        for (person, cur), amt in sorted(debts.items()):
-            ls.append(["", "", "", person, cur, float(amt)])
+    for title, table in (("You still owe (as of export)", debts), ("Still owed to you (as of export)", owed_to_me)):
+        if table:
+            ls.append([])
+            ls.append([title])
+            ls.cell(row=ls.max_row, column=1).font = Font(bold=True)
+            for (person, cur), amt in sorted(table.items()):
+                ls.append(["", "", "", person, cur, float(amt)])
     for i, wdt in enumerate([6, 17, 8, 18, 9, 14, 10, 46, 20], start=1):
         ls.column_dimensions[get_column_letter(i)].width = wdt
     ls.freeze_panes = "A2"
+
+    cs = wb.create_sheet("INR Deposits")
+    cs.append(["ID", "Date (IST)", "Type", "Amount (INR)", "Note"])
+    for cell in cs[1]:
+        cell.font = Font(bold=True)
+    for c in cash:
+        cs.append([c.id, c.created_at.strftime("%Y-%m-%d %H:%M"), c.kind, float(c.amount), c.note or ""])
+    for i, wdt in enumerate([6, 17, 10, 16, 20], start=1):
+        cs.column_dimensions[get_column_letter(i)].width = wdt
     wb.save(xlsx_path)
     return csv_path, xlsx_path

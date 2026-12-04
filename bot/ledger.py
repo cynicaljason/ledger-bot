@@ -88,7 +88,7 @@ class Loan:
     """Money borrowed from / repaid to a person. Changes balances and debts, never profit."""
     id: int
     created_at: datetime
-    kind: str            # BORROW or REPAY
+    kind: str            # BORROW / REPAY (we owe them) or LEND / COLLECT (they owe us)
     currency: str        # INR or USDT
     person: str
     chain: str | None    # USDT only, optional
@@ -98,22 +98,51 @@ class Loan:
 
     @property
     def signed(self) -> Decimal:
-        return self.amount if self.kind == "BORROW" else -self.amount
+        """Cash/coin flow for us: money comes in on BORROW and COLLECT, goes out on REPAY and LEND."""
+        return self.amount if self.kind in ("BORROW", "COLLECT") else -self.amount
 
 
-def inr_balance(trades: list[Trade], loans: list[Loan] = (), opening: Decimal = D0) -> Decimal:
-    """INR cash: BUY pays INR out, SELL brings INR in, borrowed INR in, repaid INR out."""
-    cash = sum((t.inr if t.side == "SELL" else -t.inr for t in trades), D0)
-    cash += sum((l.signed for l in loans if l.currency == "INR"), D0)
-    return opening + cash
+@dataclass
+class Cash:
+    """INR you add to (DEPOSIT) or take out of (WITHDRAW) the business yourself."""
+    id: int
+    created_at: datetime
+    kind: str            # DEPOSIT or WITHDRAW
+    amount: Decimal
+    note: str | None = None
+
+    @property
+    def signed(self) -> Decimal:
+        return self.amount if self.kind == "DEPOSIT" else -self.amount
+
+
+def inr_balance(trades: list[Trade], loans: list[Loan] = (), cash: list[Cash] = (),
+                opening: Decimal = D0) -> Decimal:
+    """INR cash: SELL in, BUY out; borrowed/collected in, repaid/lent out; deposits in, withdrawals out."""
+    total = sum((t.inr if t.side == "SELL" else -t.inr for t in trades), D0)
+    total += sum((l.signed for l in loans if l.currency == "INR"), D0)
+    total += sum((c.signed for c in cash), D0)
+    return opening + total
+
+
+def _net(loans: list[Loan], plus: str, minus: str) -> dict[tuple[str, str], Decimal]:
+    out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
+    for l in loans:
+        if l.kind == plus:
+            out[(l.person, l.currency)] += l.amount
+        elif l.kind == minus:
+            out[(l.person, l.currency)] -= l.amount
+    return {k: v for k, v in out.items() if v != 0}
 
 
 def outstanding(loans: list[Loan]) -> dict[tuple[str, str], Decimal]:
-    """(person, currency) -> amount still owed. Settled debts are dropped."""
-    out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
-    for l in loans:
-        out[(l.person, l.currency)] += l.signed
-    return {k: v for k, v in out.items() if v != 0}
+    """What WE owe: (person, currency) -> borrowed - repaid. Settled debts are dropped."""
+    return _net(loans, "BORROW", "REPAY")
+
+
+def receivables(loans: list[Loan]) -> dict[tuple[str, str], Decimal]:
+    """What OTHERS owe us: (person, currency) -> lent - collected."""
+    return _net(loans, "LEND", "COLLECT")
 
 
 def our_wallet(t: Trade) -> str:
