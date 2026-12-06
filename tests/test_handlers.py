@@ -266,5 +266,5 @@ def test_parse_entry_ref():
 
 def test_menu_has_no_month_or_export():
     labels = [b.text for row in h.MENU.keyboard for b in row]
-    assert not any("Month" in l or "Export" in l for l in labels)
+    assert not any(w in l for l in labels for w in ("Month", "Export", "Lend", "Collect"))
     assert set(h.MENU_TEXTS) == set(labels)
