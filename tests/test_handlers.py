@@ -210,9 +210,23 @@ def test_lend_collect_cash_delete_and_jobs(env):
     # deposit own INR
     assert run(h.begin_cash(msg("/inr"), ctx)) == h.C_KIND
     assert run(h.c_kind(cb("ck:DEPOSIT"), ctx)) == h.C_AMT
-    assert run(h.c_amount(msg("5,00,000"), ctx)) == h.C_CONFIRM
+    assert run(h.c_amount(msg("5,00,000"), ctx)) == h.C_NOTE
+    assert run(h.c_note(msg("Capital from HDFC"), ctx)) == h.C_CONFIRM
+    assert "Remarks: Capital from HDFC" in sink[-1]
     run(h.c_save(cb("csave"), ctx))
-    assert "INR balance: ₹5,00,000.00" in sink[-1]
+    assert "INR balance: ₹5,00,000.00" in sink[-1] and "Capital from HDFC" in sink[-1]
+    run(h.history(msg("x"), ctx))
+    assert "Capital from HDFC" in sink[-1]
+
+    # withdraw with remarks skipped
+    run(h.begin_cash(msg("/inr"), ctx))
+    run(h.c_kind(cb("ck:WITHDRAW"), ctx))
+    run(h.c_amount(msg("1000"), ctx))
+    assert run(h.c_note_skip(cb("cnote_skip"), ctx)) == h.C_CONFIRM
+    assert "Remarks: —" in sink[-1]
+    run(h.c_save(cb("csave"), ctx))
+    run(h.undo(msg("x"), ctx))
+    run(h.delete_confirm(cb("del:cash:2"), ctx))
 
     # lend 50,000 INR to Amit, collect 20,000
     assert run(h.begin_lend(msg("/lend"), ctx)) == h.L_CUR

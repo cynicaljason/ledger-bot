@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 CHAIN, AMOUNT, PRICE, OURS, OTHER, CONFIRM = range(6)
 T_FCHAIN, T_FROM, T_TCHAIN, T_TO, T_AMT, T_CONFIRM = range(10, 16)
 L_CUR, L_PERSON, L_CHAIN, L_WALLET, L_AMT, L_CONFIRM, R_PICK = range(20, 27)
-C_KIND, C_AMT, C_CONFIRM = range(30, 33)
+C_KIND, C_AMT, C_CONFIRM, C_NOTE = range(30, 34)
 
 BTN_BUY, BTN_SELL, BTN_TRANSFER = "🟢 BUY", "🔴 SELL", "🔁 Transfer"
 BTN_HOLD, BTN_TODAY, BTN_PNL, BTN_HIST = "💼 Holdings", "📅 Today", "📈 P&L", "📜 History"
@@ -671,9 +671,34 @@ async def c_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return C_AMT
     c = ctx.user_data["c"]
     c["amount"] = value
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Skip", callback_data="cnote_skip"),
+                                InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
+    await update.message.reply_text(f"{c['kind']} {fmt.inr(value)}\n\nRemarks? (e.g. capital from HDFC, "
+                                    "personal expense) — type it or tap Skip.", reply_markup=kb)
+    return C_NOTE
+
+
+def _cash_confirm(c: dict) -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="csave"),
                                 InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
-    await update.message.reply_text(f"Confirm {c['kind']} {fmt.inr(value)}", reply_markup=kb)
+    return (f"Confirm {c['kind']} {fmt.inr(c['amount'])}\nRemarks: {c.get('note') or '—'}", kb)
+
+
+async def c_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    c = ctx.user_data["c"]
+    c["note"] = " ".join(update.message.text.split())[:200]
+    text, kb = _cash_confirm(c)
+    await update.message.reply_text(text, reply_markup=kb)
+    return C_CONFIRM
+
+
+async def c_note_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    c = ctx.user_data["c"]
+    c["note"] = None
+    text, kb = _cash_confirm(c)
+    await q.edit_message_text(text, reply_markup=kb)
     return C_CONFIRM
 
 
@@ -681,8 +706,9 @@ async def c_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     q = update.callback_query
     await q.answer()
     c = ctx.user_data.pop("c")
-    cid = _db(ctx).add_cash(_now(), c["kind"], c["amount"])
-    await q.edit_message_text(f"✅ Saved C{cid}: {c['kind']} {fmt.inr(c['amount'])}\n"
+    cid = _db(ctx).add_cash(_now(), c["kind"], c["amount"], c.get("note"))
+    remark = f" — {c['note']}" if c.get("note") else ""
+    await q.edit_message_text(f"✅ Saved C{cid}: {c['kind']} {fmt.inr(c['amount'])}{remark}\n"
                               f"INR balance: {fmt.inr(_inr(ctx))}")
     return ConversationHandler.END
 
@@ -811,7 +837,8 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     lines = [f"📜 Last {len(entries)} entries"]
     for e in reversed(entries):
         if isinstance(e, Cash):
-            lines.append(f"C{e.id} {e.created_at:%d %b %H:%M} INR {e.kind} {fmt.inr(e.amount)}")
+            lines.append(f"C{e.id} {e.created_at:%d %b %H:%M} INR {e.kind} {fmt.inr(e.amount)}"
+                         + (f"\n   {e.note}" if e.note else ""))
             continue
         if isinstance(e, Loan):
             lines.append(f"L{e.id} {e.created_at:%d %b %H:%M} {_loan_desc(e)}")
@@ -893,7 +920,7 @@ def _entry_desc(kind: str, e) -> str:
                 f"{fmt.short_addr(e.to_address)} {when}")
     if kind == "loan":
         return f"L{e.id} {_loan_desc(e)} {when}"
-    return f"C{e.id} INR {e.kind} {fmt.inr(e.amount)} {when}"
+    return f"C{e.id} INR {e.kind} {fmt.inr(e.amount)}" + (f" — {e.note}" if e.note else "") + f" {when}"
 
 
 def parse_entry_ref(ref: str) -> tuple[str, int] | None:
@@ -1053,6 +1080,7 @@ def register(app: Application) -> None:
             R_PICK: [CallbackQueryHandler(r_pick, pattern=r"^rp:")],
             C_KIND: [CallbackQueryHandler(c_kind, pattern=r"^ck:")],
             C_AMT: [MessageHandler(text, c_amount)],
+            C_NOTE: [CallbackQueryHandler(c_note_skip, pattern=r"^cnote_skip$"), MessageHandler(text, c_note)],
             C_CONFIRM: [CallbackQueryHandler(c_save, pattern=r"^csave$")],
         },
         fallbacks=[CommandHandler("cancel", cancel), CallbackQueryHandler(cancel, pattern=r"^cancel$")],
