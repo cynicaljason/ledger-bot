@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
-from .ledger import Cash, LedgerState, Loan, Trade, Transfer, summarize
+from .ledger import Capital, Cash, LedgerState, Loan, Trade, Transfer, summarize
 from .validators import CHAINS
 
 HEADERS = ["ID", "Date (IST)", "Side", "Chain", "USDT", "Price (INR)", "Total (INR)",
@@ -33,7 +33,7 @@ def _row(t: Trade, state: LedgerState) -> list:
 def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
                     label: str, transfers: list[Transfer] = (), loans: list[Loan] = (),
                     debts: dict | None = None, owed_to_me: dict | None = None,
-                    cash: list[Cash] = ()) -> tuple[str, str]:
+                    cash: list[Cash] = (), capital: list[Capital] = ()) -> tuple[str, str]:
     """Write <reports_dir>/<label>/statement_<label>.{csv,xlsx}; return both paths."""
     folder = os.path.join(reports_dir, label)
     os.makedirs(folder, exist_ok=True)
@@ -46,7 +46,7 @@ def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
         w.writerow(HEADERS)
         w.writerows(rows)
 
-    s = summarize(trades, state)
+    s = summarize(trades, state, capital)
     wb = Workbook()
     ws = wb.active
     ws.title = "Summary"
@@ -116,5 +116,17 @@ def write_statement(trades: list[Trade], state: LedgerState, reports_dir: str,
         cs.append([c.id, c.created_at.strftime("%Y-%m-%d %H:%M"), c.kind, float(c.amount), c.note or ""])
     for i, wdt in enumerate([6, 17, 10, 16, 20], start=1):
         cs.column_dimensions[get_column_letter(i)].width = wdt
+
+    us = wb.create_sheet("Own USDT")
+    us.append(["ID", "Date (IST)", "Type", "USDT", "Cost Price (INR)", "Chain", "Wallet", "Profit (INR)", "Note"])
+    for cell in us[1]:
+        cell.font = Font(bold=True)
+    for c in capital:
+        profit = state.profit.get(f"U{c.id}")
+        us.append([c.id, c.created_at.strftime("%Y-%m-%d %H:%M"), c.kind, float(c.usdt), float(c.price_inr),
+                   CHAINS[c.chain][0] if c.chain else "", c.wallet or "",
+                   round(float(profit), 2) if profit else "", c.note or ""])
+    for i, wdt in enumerate([6, 17, 10, 14, 16, 10, 46, 14, 30], start=1):
+        us.column_dimensions[get_column_letter(i)].width = wdt
     wb.save(xlsx_path)
     return csv_path, xlsx_path

@@ -282,3 +282,79 @@ def test_menu_has_no_month_or_export():
     labels = [b.text for row in h.MENU.keyboard for b in row]
     assert not any(w in l for l in labels for w in ("Month", "Export", "Lend", "Collect"))
     assert set(h.MENU_TEXTS) == set(labels)
+
+
+def _bot(ctx):
+    sent = []
+    async def send_document(chat_id, f, **kw): sent.append(kw.get("caption"))
+    ctx.bot = SimpleNamespace(send_document=send_document)
+    return sent
+
+
+def test_own_usdt_deposit_withdraw_flow(env):
+    sink, ctx, msg, cb = env
+    assert run(h.begin_cash(msg("/funds"), ctx)) == h.C_KIND
+    assert run(h.o_kind(cb("uk:DEPOSIT"), ctx)) == h.O_CHAIN
+    assert run(h.o_chain(cb("uch:TRON"), ctx)) == h.O_WALLET
+    assert run(h.o_wallet_text(msg("bad"), ctx)) == h.O_WALLET
+    assert run(h.o_wallet_text(msg(TRON_A), ctx)) == h.O_AMT
+    assert run(h.o_amount(msg("1000"), ctx)) == h.O_PRICE
+    assert run(h.o_price(msg("96"), ctx)) == h.O_NOTE
+    assert run(h.o_note(msg("My capital"), ctx)) == h.O_CONFIRM
+    run(h.o_save(cb("usave"), ctx))
+    assert "Saved U1" in sink[-1] and "0.00 USDT → 1,000.00 USDT" in sink[-1]
+
+    run(h.begin_cash(msg("/funds"), ctx))
+    run(h.o_kind(cb("uk:WITHDRAW"), ctx))
+    run(h.o_chain(cb("uch:TRON"), ctx))
+    run(h.o_wallet_pick(cb("uw:0"), ctx))
+    assert run(h.o_amount(msg("1200"), ctx)) == h.O_NOTE        # leaves at average cost, no price asked
+    assert run(h.o_note_skip(cb("unote_skip"), ctx)) == h.O_CONFIRM
+    assert "This wallet only has" in sink[-1] and "is your own" in sink[-1]
+    run(h.o_save(cb("usave"), ctx))
+    run(h.delete_confirm(cb("del:capital:2"), ctx))
+    assert sink[-1] == "Deleted U2."
+    for fn in (h.holdings, h.pnl, h.today, h.month, h.history, h.undo, h.export):
+        run(fn(msg("x"), ctx))
+    assert any("OWN USDT DEPOSIT" in x and "My capital" in x for x in sink)
+
+
+def test_own_converts_jason_using_real_holdings(env):
+    """Figures from the 26 Dec screen: 4,597 in wallets, 7,127 owed, INR 21,32,175."""
+    from datetime import timedelta
+    from decimal import Decimal as D
+    sink, ctx, msg, cb = env
+    sent = _bot(ctx)
+    db = ctx.bot_data["db"]
+    t0 = h._now() - timedelta(days=5)
+    db.add_loan(t0, "BORROW", "USDT", "Jason", "ETH", ETH_B, D(4000))
+    db.add_loan(t0, "REPAY", "USDT", "Jason", "ETH", ETH_B, D(193))
+    db.add_loan(t0, "BORROW", "USDT", "Sounak", "ETH", ETH_B, D(3320))
+    db.add_loan(t0, "BORROW", "INR", "Faiyaz", None, None, D(1000000))
+    db.add_loan(t0, "LEND", "INR", "Aamir", None, None, D(12000))
+    db.add_loan(t0, "LEND", "INR", "Shueb", None, None, D(100000))
+    db.add_trade(t0 + timedelta(days=1), "SELL", "ETH", D(2530), D("99.5"), ETH_C, ETH_B)
+    db.add_cash(t0, "DEPOSIT", D(2132175) - 1000000 + 112000 - 251735)
+
+    run(h.holdings(msg("x"), ctx))
+    old = sink[-1]
+    assert "Jason: 3,807.00 USDT" in old and "-2,530.00 USDT" in old and "₹12,44,175.00" in old
+
+    ctx.args = ["jason", "96"]
+    run(h.own(msg("/own"), ctx))
+    assert "-2,530.00 USDT → 1,277.00 USDT" in sink[-1] and "₹0.00 → ₹8,855.00" in sink[-1]
+    assert len(db.all_loans()) == 6                              # preview changes nothing
+    run(h.own_confirm(cb("own:yes"), ctx))
+    assert "removed" in sink[-1] and "Backup" in sent[0]
+
+    run(h.holdings(msg("x"), ctx))
+    new = sink[-1]
+    print(new)
+    assert "Jason" not in new and "Sounak: 3,320.00 USDT" in new
+    assert "In wallets: 4,597.00 USDT" in new and "INR balance: ₹21,32,175.00" in new
+    assert "Own USDT (after debts & loans): 1,277.00 USDT" in new and "Sold ahead" not in new
+    run(h.own_confirm(cb("own:yes"), ctx))                       # double tap is harmless
+    assert "Send /own again" in sink[-1] and len(db.all_capital()) == 2
+    ctx.args = []
+    run(h.own(msg("/own"), ctx))
+    assert sink[-1].startswith("Usage")

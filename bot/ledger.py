@@ -36,35 +36,62 @@ class Trade:
 class LedgerState:
     inventory: Decimal = D0          # USDT position (pooled). Negative = sold ahead of buying (short).
     avg_cost: Decimal = D0           # INR per USDT of the open position (avg sell price when short)
-    profit: dict[int, Decimal] = field(default_factory=dict)      # trade id -> profit booked by that trade
+    profit: dict = field(default_factory=dict)       # trade id (or "U<id>" for own USDT) -> profit booked
     shortfall: dict[int, Decimal] = field(default_factory=dict)   # sell id -> USDT sold ahead of buying
 
 
-def replay(trades: list[Trade]) -> LedgerState:
+@dataclass
+class Capital:
+    """Your own USDT put into (DEPOSIT) or taken out of (WITHDRAW) the business. No INR moves.
+
+    price_inr is the cost price: it sets the cost basis, and so the profit when the coins are sold.
+    """
+    id: int
+    created_at: datetime
+    kind: str            # DEPOSIT or WITHDRAW
+    chain: str | None
+    wallet: str | None
+    usdt: Decimal
+    price_inr: Decimal
+    note: str | None = None
+
+    @property
+    def signed(self) -> Decimal:
+        return self.usdt if self.kind == "DEPOSIT" else -self.usdt
+
+
+def replay(trades: list[Trade], capital: list[Capital] = ()) -> LedgerState:
     """Weighted-average cost that also handles SELL-before-BUY.
 
     Long position: a SELL books (sell price - avg cost) x qty.
     Short position (sold before buying): a later BUY books (avg sell price - buy price) x qty.
+    Own USDT deposited counts like a BUY at its cost price (so it can also cover a short).
+    Own USDT withdrawn leaves at average cost and books no profit.
     """
     s = LedgerState()
-    for t in sorted(trades, key=lambda t: (t.created_at, t.id)):
-        d = t.usdt if t.side == "BUY" else -t.usdt
+    for t in sorted([*trades, *capital], key=lambda t: (t.created_at, t.id)):
+        own = isinstance(t, Capital)
+        key = f"U{t.id}" if own else t.id
+        d = t.signed if own else (t.usdt if t.side == "BUY" else -t.usdt)
+        sell = not own and t.side == "SELL"
+        withdraw = own and d < 0
         q, a, p = s.inventory, s.avg_cost, t.price_inr
         if q == 0 or (q > 0) == (d > 0):
             # opening / adding to a position in the same direction
             s.avg_cost = (abs(q) * a + abs(d) * p) / (abs(q) + abs(d))
             s.inventory = q + d
-            if t.side == "SELL":
-                s.profit[t.id] = D0
-                s.shortfall[t.id] = t.usdt
+            if sell:
+                s.profit[key] = D0
+                s.shortfall[key] = t.usdt
             continue
         closing = min(abs(d), abs(q))
-        s.profit[t.id] = closing * ((p - a) if q > 0 else (a - p))
+        if not withdraw:
+            s.profit[key] = closing * ((p - a) if q > 0 else (a - p))
         s.inventory = q + d
         if abs(d) > abs(q):                      # flipped through zero: remainder opens at this price
             s.avg_cost = p
-            if t.side == "SELL":
-                s.shortfall[t.id] = abs(d) - abs(q)
+            if sell:
+                s.shortfall[key] = abs(d) - abs(q)
         elif s.inventory == 0:
             s.avg_cost = D0
     return s
@@ -151,7 +178,7 @@ def our_wallet(t: Trade) -> str:
 
 
 def holdings_by_wallet(trades: list[Trade], transfers: list[Transfer] = (),
-                       loans: list[Loan] = ()) -> dict[tuple[str, str], Decimal]:
+                       loans: list[Loan] = (), capital: list[Capital] = ()) -> dict[tuple[str, str], Decimal]:
     out: dict[tuple[str, str], Decimal] = defaultdict(lambda: D0)
     for t in trades:
         out[(t.chain, our_wallet(t))] += t.usdt if t.side == "BUY" else -t.usdt
@@ -161,13 +188,16 @@ def holdings_by_wallet(trades: list[Trade], transfers: list[Transfer] = (),
     for l in loans:
         if l.currency == "USDT" and l.wallet:
             out[(l.chain, l.wallet)] += l.signed
+    for c in capital:
+        if c.wallet:
+            out[(c.chain, c.wallet)] += c.signed
     return dict(out)
 
 
 def holdings_by_chain(trades: list[Trade], transfers: list[Transfer] = (),
-                      loans: list[Loan] = ()) -> dict[str, Decimal]:
+                      loans: list[Loan] = (), capital: list[Capital] = ()) -> dict[str, Decimal]:
     out: dict[str, Decimal] = defaultdict(lambda: D0)
-    for (chain, _), bal in holdings_by_wallet(trades, transfers, loans).items():
+    for (chain, _), bal in holdings_by_wallet(trades, transfers, loans, capital).items():
         out[chain] += bal
     return dict(out)
 
@@ -196,8 +226,10 @@ def in_period(trades: list[Trade], start: datetime | None, end: datetime | None)
             if (start is None or t.created_at >= start) and (end is None or t.created_at < end)]
 
 
-def summarize(trades: list[Trade], state: LedgerState) -> PeriodSummary:
+def summarize(trades: list[Trade], state: LedgerState, capital: list[Capital] = ()) -> PeriodSummary:
     p = PeriodSummary()
+    for c in capital:                            # a deposit that covers USDT sold ahead books profit
+        p.profit += state.profit.get(f"U{c.id}", D0)
     for t in trades:
         if t.side == "BUY":
             p.buys += 1

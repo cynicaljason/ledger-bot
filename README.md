@@ -18,13 +18,14 @@ Private Telegram bot for recording USDT ⇄ INR trades and tracking profit.
 | `/repay` | Pick who you're paying back → (USDT: wallet or Skip) → amount. Shows what's still owed |
 | `/lend` | Money you lent: INR or USDT → name → (USDT: wallet or Skip) → amount |
 | `/collect` | Pick who paid you back → (USDT: wallet or Skip) → amount |
-| `/inr` | Your own INR deposit or withdrawal (keeps INR balance matching the bank) |
+| `/funds` | Your own money in or out. INR: amount → remarks. USDT: chain → wallet → amount → cost price → remarks |
+| `/own <name> <price>` | Turn a name's borrow/repay entries into your own funds at that cost price, and drop the debt |
 | `/holdings` | USDT per chain and per wallet, INR balance, who you owe, who owes you |
 | `/pnl` | Realized profit today / this month / all time |
 | `/today`, `/month [YYYY-MM]` | Buy/sell volume, average prices, profit |
 | `/history [n]` | Last n trades (default 10) |
 | `/export [YYYY-MM\|all]` | Excel + CSV statement, saved on the server and sent to you |
-| `/delete <id>` | Delete any entry: `12` = trade #12, `T1` = transfer, `L3` = borrow/lend, `C2` = INR deposit |
+| `/delete <id>` | Delete any entry: `12` = trade #12, `T1` = transfer, `L3` = borrow/lend, `C2` = INR deposit, `U1` = own USDT |
 | `/undo` | Delete the most recent entry |
 | `/backup` | Send the full ledger database file now |
 | `/cancel` | Abort the entry in progress |

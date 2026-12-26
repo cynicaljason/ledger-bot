@@ -12,7 +12,7 @@ from . import fmt
 from .config import IST, Config
 from .db import Database
 from .ledger import (
-    Cash, Loan, PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period,
+    Capital, Cash, Loan, PeriodSummary, Transfer, day_range, holdings_by_chain, holdings_by_wallet, in_period,
     inr_balance, month_range, our_wallet, outstanding, receivables, replay, summarize,
 )
 from .reports import write_statement
@@ -24,11 +24,13 @@ CHAIN, AMOUNT, PRICE, OURS, OTHER, CONFIRM = range(6)
 T_FCHAIN, T_FROM, T_TCHAIN, T_TO, T_AMT, T_CONFIRM = range(10, 16)
 L_CUR, L_PERSON, L_CHAIN, L_WALLET, L_AMT, L_CONFIRM, R_PICK = range(20, 27)
 C_KIND, C_AMT, C_CONFIRM, C_NOTE = range(30, 34)
+O_CHAIN, O_WALLET, O_AMT, O_PRICE, O_NOTE, O_CONFIRM = range(40, 46)
 
 BTN_BUY, BTN_SELL, BTN_TRANSFER = "🟢 BUY", "🔴 SELL", "🔁 Transfer"
 BTN_HOLD, BTN_TODAY, BTN_PNL, BTN_HIST = "💼 Holdings", "📅 Today", "📈 P&L", "📜 History"
 BTN_BORROW, BTN_REPAY, BTN_LEND, BTN_COLLECT = "🤝 Borrow", "💸 Repay", "➡️ Lend", "⬅️ Collect"
-BTN_CASH = "🏦 INR"
+BTN_CASH = "🏦 Own funds"
+BTN_CASH_OLD = "🏦 INR"      # label on keyboards sent before the rename
 
 MENU = ReplyKeyboardMarkup(
     [[BTN_BUY, BTN_SELL, BTN_TRANSFER],
@@ -86,8 +88,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "BUY = you receive USDT, pay INR.\nSELL = you send USDT, receive INR.\n"
         "TRANSFER = move USDT between your own wallets (no profit effect).\n"
         "BORROW / REPAY = money you borrowed (INR or USDT). LEND / COLLECT = money others owe you.\n"
-        "🏦 INR = your own INR deposits / withdrawals.\n\n"
-        "Commands: /buy /sell /transfer /borrow /repay /lend /collect /inr /holdings /pnl /today "
+        "🏦 Own funds = your own INR or USDT going in / out.\n\n"
+        "Commands: /buy /sell /transfer /borrow /repay /lend /collect /funds /own /holdings /pnl /today "
         "/month [YYYY-MM] /history [n] /export [YYYY-MM|all] /delete <id> /undo /backup /cancel",
         reply_markup=MENU,
     )
@@ -109,9 +111,13 @@ def _inr(ctx: ContextTypes.DEFAULT_TYPE):
     return inr_balance(db.all_trades(), db.all_loans(), db.all_cash())
 
 
+def _state(ctx: ContextTypes.DEFAULT_TYPE):
+    return replay(_db(ctx).all_trades(), _db(ctx).all_capital())
+
+
 def _balances(ctx: ContextTypes.DEFAULT_TYPE) -> dict:
     db = _db(ctx)
-    return holdings_by_wallet(db.all_trades(), db.all_transfers(), db.all_loans())
+    return holdings_by_wallet(db.all_trades(), db.all_transfers(), db.all_loans(), db.all_capital())
 
 
 def _wallet_balance(ctx: ContextTypes.DEFAULT_TYPE, chain: str, wallet: str):
@@ -236,7 +242,7 @@ async def save_trade(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     recv, send = (t["ours"], t["other"]) if t["side"] == "BUY" else (t["other"], t["ours"])
     trade_id = db.add_trade(_now(), t["side"], t["chain"], t["usdt"], t["price"], recv, send)
     after = _wallet_balance(ctx, t["chain"], t["ours"])
-    state = replay(db.all_trades())
+    state = replay(db.all_trades(), db.all_capital())
     lines = [f"✅ Saved #{trade_id}: {t['side']} {fmt.usdt(t['usdt'])} @ {fmt.price(t['price'])} "
              f"on {CHAINS[t['chain']][0]}"]
     if state.profit.get(trade_id):
@@ -440,7 +446,7 @@ def _loan_chain_kb() -> InlineKeyboardMarkup:
 
 
 def _reset(ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    for key in ("t", "x", "l", "c", "x_choices", "l_names", "r_choices"):
+    for key in ("t", "x", "l", "c", "o", "x_choices", "l_names", "r_choices"):
         ctx.user_data.pop(key, None)
 
 
@@ -648,11 +654,14 @@ async def r_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 async def begin_cash(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     _reset(ctx)
     ctx.user_data["c"] = {}
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("➕ Deposit", callback_data="ck:DEPOSIT"),
-                                InlineKeyboardButton("➖ Withdraw", callback_data="ck:WITHDRAW")],
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("➕ INR in", callback_data="ck:DEPOSIT"),
+                                InlineKeyboardButton("➖ INR out", callback_data="ck:WITHDRAW")],
+                               [InlineKeyboardButton("➕ USDT in", callback_data="uk:DEPOSIT"),
+                                InlineKeyboardButton("➖ USDT out", callback_data="uk:WITHDRAW")],
                                [InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
     await update.effective_message.reply_text(
-        f"🏦 INR balance: {fmt.inr(_inr(ctx))}\n\nAdding your own INR, or taking INR out?", reply_markup=kb)
+        f"🏦 Own funds\nINR balance: {fmt.inr(_inr(ctx))}\nOwn USDT: {fmt.usdt(_state(ctx).inventory)}\n\n"
+        "Are you putting your own money in, or taking it out?", reply_markup=kb)
     return C_KIND
 
 
@@ -713,6 +722,204 @@ async def c_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
+# ---------- own USDT deposit / withdraw ----------
+
+def _own_desc(e: Capital) -> str:
+    where = f" {CHAINS[e.chain][0]}" if e.chain else ""
+    return f"OWN USDT {e.kind}{where} {fmt.usdt(e.usdt)} @ cost {fmt.inr(e.price_inr)}"
+
+
+async def o_kind(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    _reset(ctx)
+    kind = q.data.split(":", 1)[1]
+    ctx.user_data["o"] = {"kind": kind}
+    await q.edit_message_text(f"OWN USDT {kind} — which chain?", reply_markup=_chain_kb("uch"))
+    return O_CHAIN
+
+
+async def o_chain(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    o = ctx.user_data["o"]
+    o["chain"] = q.data.split(":", 1)[1]
+    verb = "holds this USDT" if o["kind"] == "DEPOSIT" else "is the USDT leaving"
+    await q.edit_message_text(f"OWN USDT {o['kind']} on {CHAINS[o['chain']][0]}\n\n"
+                              f"Which of your wallets {verb}? Pick one or type an address:",
+                              reply_markup=_wallet_kb(ctx, o["chain"], prefix="uw"))
+    return O_WALLET
+
+
+async def o_wallet_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    ctx.user_data["o"]["wallet"] = ctx.user_data["x_choices"][int(q.data.split(":", 1)[1])]
+    await q.edit_message_text(f"Wallet: {ctx.user_data['o']['wallet']}\n\nUSDT amount?")
+    return O_AMT
+
+
+async def o_wallet_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    addr = update.message.text.strip()
+    chain = ctx.user_data["o"]["chain"]
+    if not valid_address(chain, addr):
+        await update.message.reply_text(f"That isn't a valid {CHAINS[chain][0]} address. Try again:")
+        return O_WALLET
+    ctx.user_data["o"]["wallet"] = addr
+    await update.message.reply_text("USDT amount?")
+    return O_AMT
+
+
+async def _ask_own_note(update: Update, o: dict) -> int:
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Skip", callback_data="unote_skip"),
+                                InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
+    await update.message.reply_text("Remarks? Type it or tap Skip.", reply_markup=kb)
+    return O_NOTE
+
+
+async def o_amount(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    value = parse_positive_decimal(update.message.text)
+    if value is None:
+        await update.message.reply_text("Enter a positive number, e.g. 1500")
+        return O_AMT
+    o = ctx.user_data["o"]
+    o["usdt"] = value
+    state = _state(ctx)
+    if o["kind"] == "WITHDRAW" and state.inventory > 0:
+        o["price"] = state.avg_cost              # own coins leave at average cost: no profit, no question
+        return await _ask_own_note(update, o)
+    await update.message.reply_text("Cost price in INR per USDT? (what you paid, e.g. 96)")
+    return O_PRICE
+
+
+async def o_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    value = parse_positive_decimal(update.message.text)
+    if value is None:
+        await update.message.reply_text("Enter a positive price, e.g. 96")
+        return O_PRICE
+    ctx.user_data["o"]["price"] = value
+    return await _ask_own_note(update, ctx.user_data["o"])
+
+
+def _own_confirm(ctx: ContextTypes.DEFAULT_TYPE) -> tuple[str, InlineKeyboardMarkup]:
+    o = ctx.user_data["o"]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Save", callback_data="usave"),
+                                InlineKeyboardButton("✖ Cancel", callback_data="cancel")]])
+    text = (f"Confirm OWN USDT {o['kind']}\nWallet: {o['wallet']} ({CHAINS[o['chain']][0]})\n"
+            f"Amount: {fmt.usdt(o['usdt'])}\nCost price: {fmt.inr(o['price'])}\nRemarks: {o.get('note') or '—'}")
+    if o["kind"] == "WITHDRAW":
+        bal = _wallet_balance(ctx, o["chain"], o["wallet"]) or 0
+        own = max(_state(ctx).inventory, 0)
+        if o["usdt"] > bal:
+            text += f"\n\n⚠️ This wallet only has {fmt.usdt(bal)} in the ledger."
+        if o["usdt"] > own:
+            text += f"\n\n⚠️ Only {fmt.usdt(own)} is your own. The rest is borrowed."
+    return text, kb
+
+
+async def o_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    ctx.user_data["o"]["note"] = " ".join(update.message.text.split())[:200]
+    text, kb = _own_confirm(ctx)
+    await update.message.reply_text(text, reply_markup=kb)
+    return O_CONFIRM
+
+
+async def o_note_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    ctx.user_data["o"]["note"] = None
+    text, kb = _own_confirm(ctx)
+    await update.callback_query.edit_message_text(text, reply_markup=kb)
+    return O_CONFIRM
+
+
+async def o_save(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    o = ctx.user_data.pop("o")
+    before = _wallet_balance(ctx, o["chain"], o["wallet"]) or 0
+    uid = _db(ctx).add_capital(_now(), o["kind"], o["chain"], o["wallet"], o["usdt"], o["price"], o.get("note"))
+    after = _wallet_balance(ctx, o["chain"], o["wallet"])
+    state = _state(ctx)
+    lines = [f"✅ Saved U{uid}: OWN USDT {o['kind']} {fmt.usdt(o['usdt'])} @ cost {fmt.inr(o['price'])}"
+             + (f" — {o['note']}" if o.get("note") else "")]
+    if state.profit.get(f"U{uid}"):
+        lines.append(f"Profit booked on USDT you had sold ahead: {fmt.inr(state.profit[f'U{uid}'])}")
+    lines.append(f"Wallet {fmt.short_addr(o['wallet'])}: {fmt.usdt(before)} → {fmt.usdt(after)}")
+    lines.append(_position_line(state))
+    await q.edit_message_text("\n".join(lines))
+    return ConversationHandler.END
+
+
+# ---------- /own <name> <price>: turn someone's borrow entries into own funds ----------
+
+def _loans_as_own(loans: list[Loan], price) -> tuple[list[Capital], list[Cash]]:
+    """Same dates, wallets and amounts. Money in = DEPOSIT, money out = WITHDRAW."""
+    capital, cash = [], []
+    for l in loans:
+        kind = "DEPOSIT" if l.signed > 0 else "WITHDRAW"
+        note = f"was L{l.id} {l.kind} {l.person}"
+        if l.currency == "USDT":
+            capital.append(Capital(-l.id, l.created_at, kind, l.chain, l.wallet, l.amount, price, note))
+        else:
+            cash.append(Cash(-l.id, l.created_at, kind, l.amount, note))
+    return capital, cash
+
+
+async def own(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx.user_data.pop("own", None)
+    args = ctx.args or []
+    price = parse_positive_decimal(args[-1]) if len(args) >= 2 else None
+    if price is None:
+        await update.effective_message.reply_text(
+            "Usage: /own Jason 96\n\nTurns every borrow/repay entry under that name into your own funds, at that "
+            "cost price per USDT, and removes the name from your debts.")
+        return
+    name = " ".join(args[:-1])
+    db = _db(ctx)
+    loans = [l for l in db.all_loans() if l.person.lower() == name.lower()]
+    if not loans:
+        await update.effective_message.reply_text(f"No borrow/lend entries for {name}.")
+        return
+    trades, capital = db.all_trades(), db.all_capital()
+    before = replay(trades, capital)
+    new_capital, new_cash = _loans_as_own(loans, price)
+    after = replay(trades, [*capital, *new_capital])
+    ctx.user_data["own"] = {"ids": [l.id for l in loans], "price": price, "name": loans[0].person}
+    lines = [f"Turn {loans[0].person}'s {len(loans)} entries into your own funds?", ""]
+    lines += [f"L{l.id} {l.created_at:%d %b} {_loan_desc(l)}" for l in loans[:15]]
+    if len(loans) > 15:
+        lines.append(f"…and {len(loans) - 15} more")
+    lines += ["", f"Cost price: {fmt.inr(price)} per USDT",
+              f"Own USDT: {fmt.usdt(before.inventory)} → {fmt.usdt(after.inventory)}",
+              f"All-time profit: {fmt.inr(sum(before.profit.values(), start=0))} → "
+              f"{fmt.inr(sum(after.profit.values(), start=0))}",
+              "Wallet and INR balances stay the same.", "", "A backup is sent to you first."]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes, convert", callback_data="own:yes"),
+                                InlineKeyboardButton("Keep as is", callback_data="own:no")]])
+    await update.effective_message.reply_text("\n".join(lines), reply_markup=kb)
+
+
+async def own_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    pending = ctx.user_data.pop("own", None)
+    if q.data == "own:no":
+        await q.edit_message_text("Nothing changed.")
+        return
+    db = _db(ctx)
+    loans = [l for l in db.all_loans() if pending and l.id in pending["ids"]]
+    if not loans or len(loans) != len(pending["ids"]):
+        await q.edit_message_text("Those entries changed since you asked. Send /own again.")
+        return
+    await _send_backup(ctx, _cfg(ctx).owner_id, f"🗄 Backup before converting {pending['name']}'s entries.")
+    capital, cash = _loans_as_own(loans, pending["price"])
+    db.replace_loans([l.id for l in loans], capital, cash)
+    state = _state(ctx)
+    await q.edit_message_text(f"✅ {pending['name']} removed from your debts. {len(loans)} entries are now your own "
+                              f"funds.\n{_position_line(state)}\n"
+                              f"All-time profit: {fmt.inr(sum(state.profit.values(), start=0))}")
+
+
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     _reset(ctx)
     if update.callback_query:
@@ -751,10 +958,10 @@ def _parse_month(args: list[str]) -> tuple[int, int] | None:
 
 
 async def today(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    trades = _db(ctx).all_trades()
-    state = replay(trades)
+    trades, capital = _db(ctx).all_trades(), _db(ctx).all_capital()
+    state = replay(trades, capital)
     start, end = day_range(_now().date())
-    s = summarize(in_period(trades, start, end), state)
+    s = summarize(in_period(trades, start, end), state, in_period(capital, start, end))
     await update.effective_message.reply_text(_summary_text(f"📅 Today ({start:%d %b %Y})", s))
 
 
@@ -763,21 +970,21 @@ async def month(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if ym is None:
         await update.effective_message.reply_text("Usage: /month 2026-11")
         return
-    trades = _db(ctx).all_trades()
-    state = replay(trades)
+    trades, capital = _db(ctx).all_trades(), _db(ctx).all_capital()
+    state = replay(trades, capital)
     start, end = month_range(*ym)
-    s = summarize(in_period(trades, start, end), state)
+    s = summarize(in_period(trades, start, end), state, in_period(capital, start, end))
     await update.effective_message.reply_text(_summary_text(f"🗓 {start:%B %Y}", s))
 
 
 async def pnl(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    trades = _db(ctx).all_trades()
-    state = replay(trades)
+    trades, capital = _db(ctx).all_trades(), _db(ctx).all_capital()
+    state = replay(trades, capital)
     now = _now()
     d0, d1 = day_range(now.date())
     m0, m1 = month_range(now.year, now.month)
-    t_profit = summarize(in_period(trades, d0, d1), state).profit
-    m_profit = summarize(in_period(trades, m0, m1), state).profit
+    t_profit = summarize(in_period(trades, d0, d1), state, in_period(capital, d0, d1)).profit
+    m_profit = summarize(in_period(trades, m0, m1), state, in_period(capital, m0, m1)).profit
     a_profit = sum(state.profit.values(), start=0)
     await update.effective_message.reply_text(
         "📈 Realized profit\n"
@@ -791,10 +998,10 @@ async def pnl(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def holdings(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db = _db(ctx)
-    trades, transfers, loans = db.all_trades(), db.all_transfers(), db.all_loans()
-    state = replay(trades)
-    per_chain = holdings_by_chain(trades, transfers, loans)
-    per_wallet = holdings_by_wallet(trades, transfers, loans)
+    trades, transfers, loans, capital = db.all_trades(), db.all_transfers(), db.all_loans(), db.all_capital()
+    state = replay(trades, capital)
+    per_chain = holdings_by_chain(trades, transfers, loans, capital)
+    per_wallet = holdings_by_wallet(trades, transfers, loans, capital)
     debts, owed_to_me = outstanding(loans), receivables(loans)
     cash = _inr(ctx)
     lines = ["💼 Holdings (in your wallets)"]
@@ -829,13 +1036,21 @@ async def history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         n = max(1, min(50, int(ctx.args[0])))
     db = _db(ctx)
     trades, transfers, loans, cash = db.all_trades(), db.all_transfers(), db.all_loans(), db.all_cash()
-    if not (trades or transfers or loans or cash):
+    capital = db.all_capital()
+    if not (trades or transfers or loans or cash or capital):
         await update.effective_message.reply_text("No entries yet.")
         return
-    state = replay(trades)
-    entries = sorted([*trades, *transfers, *loans, *cash], key=lambda e: e.created_at)[-n:]
+    state = replay(trades, capital)
+    entries = sorted([*trades, *transfers, *loans, *cash, *capital], key=lambda e: e.created_at)[-n:]
     lines = [f"📜 Last {len(entries)} entries"]
     for e in reversed(entries):
+        if isinstance(e, Capital):
+            pl = state.profit.get(f"U{e.id}")
+            lines.append(f"U{e.id} {e.created_at:%d %b %H:%M} {_own_desc(e)}"
+                         + (f" | P&L {fmt.inr(pl)}" if pl else "")
+                         + (f"\n   wallet {fmt.short_addr(e.wallet)}" if e.wallet else "")
+                         + (f"\n   {e.note}" if e.note else ""))
+            continue
         if isinstance(e, Cash):
             lines.append(f"C{e.id} {e.created_at:%d %b %H:%M} INR {e.kind} {fmt.inr(e.amount)}"
                          + (f"\n   {e.note}" if e.note else ""))
@@ -864,7 +1079,9 @@ def build_statement(ctx_or_app_data: dict, label: str) -> tuple[str, str]:
     db: Database = ctx_or_app_data["db"]
     cfg: Config = ctx_or_app_data["config"]
     trades, transfers, loans, cash = db.all_trades(), db.all_transfers(), db.all_loans(), db.all_cash()
-    state = replay(trades)
+    capital = db.all_capital()
+    state = replay(trades, capital)
+    period_u = capital
     if label == "all":
         period, period_x, period_l, period_c = trades, transfers, loans, cash
     else:
@@ -874,8 +1091,9 @@ def build_statement(ctx_or_app_data: dict, label: str) -> tuple[str, str]:
         period_x = [x for x in transfers if start <= x.created_at < end]
         period_l = [l for l in loans if start <= l.created_at < end]
         period_c = [c for c in cash if start <= c.created_at < end]
+        period_u = in_period(capital, start, end)
     return write_statement(period, state, cfg.reports_dir, label, period_x, period_l, outstanding(loans),
-                           receivables(loans), period_c)
+                           receivables(loans), period_c, period_u)
 
 
 async def export(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -908,7 +1126,7 @@ async def monthly_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ---------- delete any entry / undo last ----------
 
-PREFIX = {"trade": "#", "transfer": "T", "loan": "L", "cash": "C"}
+PREFIX = {"trade": "#", "transfer": "T", "loan": "L", "cash": "C", "capital": "U"}
 
 
 def _entry_desc(kind: str, e) -> str:
@@ -920,13 +1138,15 @@ def _entry_desc(kind: str, e) -> str:
                 f"{fmt.short_addr(e.to_address)} {when}")
     if kind == "loan":
         return f"L{e.id} {_loan_desc(e)} {when}"
+    if kind == "capital":
+        return f"U{e.id} {_own_desc(e)}" + (f" — {e.note}" if e.note else "") + f" {when}"
     return f"C{e.id} INR {e.kind} {fmt.inr(e.amount)}" + (f" — {e.note}" if e.note else "") + f" {when}"
 
 
 def parse_entry_ref(ref: str) -> tuple[str, int] | None:
     """'12' / '#12' -> trade 12, 'T1' -> transfer, 'L3' -> loan, 'C2' -> INR deposit/withdrawal."""
     ref = ref.strip().upper()
-    kinds = {"#": "trade", "T": "transfer", "L": "loan", "C": "cash"}
+    kinds = {"#": "trade", "T": "transfer", "L": "loan", "C": "cash", "U": "capital"}
     kind = "trade"
     if ref and ref[0] in kinds:
         kind, ref = kinds[ref[0]], ref[1:]
@@ -943,7 +1163,7 @@ async def delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if parsed is None:
         await update.effective_message.reply_text(
             "Usage: /delete 12 (trade #12), /delete T1 (transfer), /delete L3 (borrow/lend), "
-            "/delete C2 (INR deposit/withdraw). Numbers are shown in 📜 History.")
+            "/delete C2 (INR deposit/withdraw), /delete U1 (own USDT). Numbers are shown in 📜 History.")
         return
     kind, entry_id = parsed
     e = _db(ctx).get_entry(kind, entry_id)
@@ -988,12 +1208,13 @@ async def daily_summary_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db = _db(ctx)
     trades = db.all_trades()
     start, end = day_range(_now().date())
-    others = [e for e in [*db.all_transfers(), *db.all_loans(), *db.all_cash()] if start <= e.created_at < end]
+    capital = db.all_capital()
+    others = [e for e in [*db.all_transfers(), *db.all_loans(), *db.all_cash(), *capital] if start <= e.created_at < end]
     today_trades = in_period(trades, start, end)
     if not today_trades and not others:
         return
-    state = replay(trades)
-    text = (_summary_text(f"🌙 Daily summary {start:%d %b %Y}", summarize(today_trades, state))
+    state = replay(trades, capital)
+    text = (_summary_text(f"🌙 Daily summary {start:%d %b %Y}", summarize(today_trades, state, in_period(capital, start, end)))
             + f"\nOther entries today: {len(others)}\n\n{_position_line(state)}\nINR balance: {fmt.inr(_inr(ctx))}")
     await ctx.bot.send_message(_cfg(ctx).owner_id, text)
 
@@ -1038,7 +1259,7 @@ def register(app: Application) -> None:
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, owner_gate), group=-1)
 
-    text = filters.TEXT & ~filters.COMMAND & ~filters.Text(MENU_TEXTS)
+    text = filters.TEXT & ~filters.COMMAND & ~filters.Text([*MENU_TEXTS, BTN_CASH_OLD])
     # One conversation for trades and transfers, so starting one resets the other.
     conv = ConversationHandler(
         entry_points=[
@@ -1054,8 +1275,8 @@ def register(app: Application) -> None:
             MessageHandler(filters.Text([BTN_LEND]), begin_lend),
             CommandHandler("collect", begin_collect),
             MessageHandler(filters.Text([BTN_COLLECT]), begin_collect),
-            CommandHandler("inr", begin_cash),
-            MessageHandler(filters.Text([BTN_CASH]), begin_cash),
+            CommandHandler(["funds", "inr"], begin_cash),
+            MessageHandler(filters.Text([BTN_CASH, BTN_CASH_OLD]), begin_cash),
         ],
         states={
             CHAIN: [CallbackQueryHandler(got_chain, pattern=r"^chain:")],
@@ -1078,7 +1299,13 @@ def register(app: Application) -> None:
             L_AMT: [MessageHandler(text, l_amount)],
             L_CONFIRM: [CallbackQueryHandler(l_save, pattern=r"^lsave$")],
             R_PICK: [CallbackQueryHandler(r_pick, pattern=r"^rp:")],
-            C_KIND: [CallbackQueryHandler(c_kind, pattern=r"^ck:")],
+            C_KIND: [CallbackQueryHandler(c_kind, pattern=r"^ck:"), CallbackQueryHandler(o_kind, pattern=r"^uk:")],
+            O_CHAIN: [CallbackQueryHandler(o_chain, pattern=r"^uch:")],
+            O_WALLET: [CallbackQueryHandler(o_wallet_pick, pattern=r"^uw:"), MessageHandler(text, o_wallet_text)],
+            O_AMT: [MessageHandler(text, o_amount)],
+            O_PRICE: [MessageHandler(text, o_price)],
+            O_NOTE: [CallbackQueryHandler(o_note_skip, pattern=r"^unote_skip$"), MessageHandler(text, o_note)],
+            O_CONFIRM: [CallbackQueryHandler(o_save, pattern=r"^usave$")],
             C_AMT: [MessageHandler(text, c_amount)],
             C_NOTE: [CallbackQueryHandler(c_note_skip, pattern=r"^cnote_skip$"), MessageHandler(text, c_note)],
             C_CONFIRM: [CallbackQueryHandler(c_save, pattern=r"^csave$")],
@@ -1098,6 +1325,8 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("undo", undo))
     app.add_handler(CommandHandler("delete", delete))
     app.add_handler(CommandHandler("backup", backup))
+    app.add_handler(CommandHandler("own", own))
+    app.add_handler(CallbackQueryHandler(own_confirm, pattern=r"^own:"))
     app.add_handler(CallbackQueryHandler(delete_confirm, pattern=r"^del:"))
     app.add_handler(MessageHandler(filters.Text([BTN_TODAY]), today))
     app.add_handler(MessageHandler(filters.Text([BTN_PNL]), pnl))

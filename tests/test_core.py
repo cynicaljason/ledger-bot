@@ -4,7 +4,7 @@ from decimal import Decimal as D
 from bot import fmt
 from bot.config import IST
 from bot.db import Database
-from bot.ledger import Cash, Loan, Trade, Transfer, inr_balance, outstanding, receivables, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
+from bot.ledger import Capital, Cash, Loan, Trade, Transfer, inr_balance, outstanding, receivables, holdings_by_chain, holdings_by_wallet, in_period, month_range, replay, summarize
 from bot.reports import write_statement
 from bot.validators import parse_positive_decimal, valid_address
 
@@ -89,7 +89,7 @@ def test_db_transfer_and_undo_order(tmp_path):
     csv_p, xlsx_p = write_statement(db.all_trades(), replay(db.all_trades()), str(tmp_path / "r"), "all",
                                     db.all_transfers())
     from openpyxl import load_workbook
-    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers", "Borrow-Repay", "INR Deposits"]
+    assert load_workbook(xlsx_p).sheetnames == ["Summary", "Trades", "Transfers", "Borrow-Repay", "INR Deposits", "Own USDT"]
 
 
 def test_month_range_december():
@@ -195,3 +195,32 @@ def test_delete_any_entry_and_snapshot(tmp_path):
     import sqlite3
     snap = db.snapshot(str(tmp_path / "snap.db"))
     assert sqlite3.connect(snap).execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
+
+
+def test_own_usdt_sets_cost_and_withdraw_books_no_profit():
+    dep = Capital(1, T0, "DEPOSIT", "TRON", "TA", D(1000), D(96))
+    sell = tr(1, "SELL", 400, "99.5", days=1)
+    wd = Capital(2, T0 + timedelta(days=2), "WITHDRAW", "TRON", "TA", D(100), D(96))
+    s = replay([sell], [dep, wd])
+    assert s.profit == {1: D("3.5") * 400}
+    assert s.inventory == 500 and s.avg_cost == 96
+    assert holdings_by_wallet([], [], [], [dep, wd]) == {("TRON", "TA"): 900}
+
+
+def test_own_usdt_covers_short_and_profit_reaches_period_summary():
+    sell = tr(1, "SELL", 2530, "99.5")
+    dep = Capital(1, T0 + timedelta(days=1), "DEPOSIT", "TRON", "TA", D(3807), D(96))
+    s = replay([sell], [dep])                       # same id as the trade: keys must not collide
+    assert s.inventory == 1277 and s.profit == {1: 0, "U1": D(8855)}
+    assert summarize([], s, [dep]).profit == 8855
+
+
+def test_replace_loans_is_all_or_nothing(tmp_path):
+    import pytest, sqlite3
+    db = Database(str(tmp_path / "l.db"))
+    lid = db.add_loan(T0, "BORROW", "USDT", "Jason", "TRON", "TA", D(10))
+    bad = Capital(0, T0, "NONSENSE", "TRON", "TA", D(10), D(96))
+    good = Capital(0, T0, "DEPOSIT", "TRON", "TA", D(10), D(96))
+    with pytest.raises(sqlite3.IntegrityError):
+        db.replace_loans([lid], [good, bad], [])
+    assert len(db.all_loans()) == 1 and db.all_capital() == []

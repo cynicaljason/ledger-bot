@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from decimal import Decimal
 
-from .ledger import Cash, Loan, Trade, Transfer
+from .ledger import Capital, Cash, Loan, Trade, Transfer
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -46,6 +46,16 @@ CREATE TABLE IF NOT EXISTS cash (
     created_at TEXT NOT NULL,
     kind       TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW')),
     amount     TEXT NOT NULL,
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS capital (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW')),
+    chain      TEXT,
+    wallet     TEXT,
+    usdt       TEXT NOT NULL,
+    price_inr  TEXT NOT NULL,
     note       TEXT
 );
 """
@@ -185,13 +195,44 @@ class Database:
         return [Cash(r["id"], datetime.fromisoformat(r["created_at"]), r["kind"], Decimal(r["amount"]), r["note"])
                 for r in rows]
 
+    # ----- own USDT deposits / withdrawals -----
+
+    _ADD_CAPITAL = ("INSERT INTO capital (created_at, kind, chain, wallet, usdt, price_inr, note) "
+                    "VALUES (?,?,?,?,?,?,?)")
+
+    def add_capital(self, created_at: datetime, kind: str, chain: str | None, wallet: str | None,
+                    usdt: Decimal, price_inr: Decimal, note: str | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(self._ADD_CAPITAL, (created_at.isoformat(timespec="seconds"), kind, chain,
+                                                         wallet, str(usdt), str(price_inr), note))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def all_capital(self) -> list[Capital]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM capital ORDER BY created_at, id").fetchall()
+        return [Capital(r["id"], datetime.fromisoformat(r["created_at"]), r["kind"], r["chain"], r["wallet"],
+                        Decimal(r["usdt"]), Decimal(r["price_inr"]), r["note"]) for r in rows]
+
+    def replace_loans(self, loan_ids: list[int], capital: list[Capital], cash: list[Cash]) -> None:
+        """Swap loan entries for own-money entries, all or nothing."""
+        with self._lock, self._conn:             # connection context: commit, or roll back on error
+            for c in capital:
+                self._conn.execute(self._ADD_CAPITAL, (c.created_at.isoformat(timespec="seconds"), c.kind, c.chain,
+                                                       c.wallet, str(c.usdt), str(c.price_inr), c.note))
+            for c in cash:
+                self._conn.execute("INSERT INTO cash (created_at, kind, amount, note) VALUES (?,?,?,?)",
+                                   (c.created_at.isoformat(timespec="seconds"), c.kind, str(c.amount), c.note))
+            self._conn.executemany("DELETE FROM loans WHERE id = ?", [(i,) for i in loan_ids])
+
     # ----- generic lookup / delete by kind -----
 
-    _TABLES = {"trade": "trades", "transfer": "transfers", "loan": "loans", "cash": "cash"}
+    _TABLES = {"trade": "trades", "transfer": "transfers", "loan": "loans", "cash": "cash",
+               "capital": "capital"}
 
     def get_entry(self, kind: str, entry_id: int):
         loaders = {"trade": self.all_trades, "transfer": self.all_transfers, "loan": self.all_loans,
-                   "cash": self.all_cash}
+                   "cash": self.all_cash, "capital": self.all_capital}
         return next((e for e in loaders[kind]() if e.id == entry_id), None)
 
     def delete_entry(self, kind: str, entry_id: int) -> None:
